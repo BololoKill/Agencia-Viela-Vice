@@ -28,7 +28,8 @@ def load_json_safe(filepath, default_val):
         if not p.exists():
             return default_val
         try:
-            with open(p, "r", encoding="utf-8") as f:
+            # utf-8-sig também lê o arquivo salvo com marca UTF-8 (BOM) pelo Bloco de Notas, que antes era ignorado
+            with open(p, "r", encoding="utf-8-sig") as f:
                 return json.load(f)
         except PermissionError:
             # No Windows o arquivo fica bloqueado por instantes durante a troca atômica.
@@ -67,27 +68,34 @@ def save_json_safe(filepath, data):
             pass
 
 
+_PALAVROES = {
+    "porra": "p***a",
+    "caralho": "c*****o",
+    "merda": "m***a",
+    "puta": "p***a",
+    "viado": "v***o",
+    "fdp": "f**",
+    "desgraça": "d******a",
+    "cacete": "c*****e",
+    "fuck": "f***",
+    "shit": "s***",
+    "cu": "c*",
+    "arrombado": "a********o",
+}
+
+
 def censor_text(text: str) -> str:
     """Substitui profanidades e palavras sensíveis por asteriscos para conformidade com o YouTube."""
     if not text:
         return ""
-    profanities = {
-        r"\bporra\b": "p***a",
-        r"\bcaralho\b": "c*****o",
-        r"\bmerda\b": "m***a",
-        r"\bputa\b": "p***a",
-        r"\bviado\b": "v***o",
-        r"\bfdp\b": "f**",
-        r"\bdesgraça\b": "d******a",
-        r"\bcacete\b": "c*****e",
-        r"\bfuck\b": "f***",
-        r"\bshit\b": "s***",
-        r"\bcu\b": "c*",
-        r"\barrombado\b": "a********o"
-    }
-    for pattern, replacement in profanities.items():
-        text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)
+    for palavra, troca in _PALAVROES.items():
+        text = re.sub(rf"\b{palavra}\b", troca, text, flags=re.IGNORECASE)
     return text
+
+
+def e_palavrao(palavra: str) -> bool:
+    """A palavra falada é um dos palavrões censurados (com ou sem pontuação em volta): no Short ela vira bipe."""
+    return re.sub(r"[^\w]", "", str(palavra or "")).lower() in _PALAVROES
 
 
 def _escrever_console(linha: str):
@@ -105,13 +113,28 @@ def _higienizar_mensagem(mensagem) -> str:
 
 
 def _rotacionar_log(alvo: Path):
-    """Mantém apenas as linhas recentes quando o arquivo atinge o limite."""
+    """
+    Mantém apenas as linhas recentes quando o arquivo atinge o limite.
+    No Windows, com o registro aberto por outro programa (quem acompanha o log ao vivo), a troca de arquivo é
+    recusada: aí as linhas recentes são regravadas no próprio arquivo. Regressão de 25/11: a troca recusada deixava
+    um arquivo provisório para trás a cada linha e o registro passava do limite.
+    """
     with open(alvo, "r", encoding="utf-8", errors="replace") as f:
         recentes = list(deque(f, maxlen=MAX_LINHAS_LOG))
     tmp = alvo.with_name(f"{alvo.name}.{os.getpid()}.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.writelines(recentes)
-    os.replace(tmp, alvo)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.writelines(recentes)
+        os.replace(tmp, alvo)
+    except OSError:
+        with open(alvo, "w", encoding="utf-8") as f:
+            f.writelines(recentes)
+    finally:
+        for sobra in alvo.parent.glob(f"{alvo.name}.*.tmp"):
+            try:
+                sobra.unlink()
+            except OSError:
+                pass
 
 
 def log_terminal(mensagem: str, log_file: Path = None):

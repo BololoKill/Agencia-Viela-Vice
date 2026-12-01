@@ -21,17 +21,24 @@ function atualizarTudo() {
     var ag = d.agendados || d.fila || [];
     document.getElementById('m-est').innerText = pend.length;
     var envios = d.envios_hoje || 0;
-    var limiteEnvios = d.limite_envios || 3;
+    var limiteEnvios = d.limite_envios || 12;
+    var porTipo = d.cota_por_tipo || { longo: 1, short: 5 };
     document.getElementById('m-env').innerText = envios + '/' + limiteEnvios;
+    var tiposEnv = document.getElementById('m-env-tipos');
+    if (tiposEnv) tiposEnv.innerText = porTipo.longo + ' longo + ' + porTipo.short + ' Shorts por canal';
     document.getElementById('b-niv').innerHTML = 'Publicação<br>' + envios + '/' + limiteEnvios;
-    var canal = d.canal || {};
-    document.getElementById('m-canal').innerText = canal.inscritos != null ? Number(canal.inscritos).toLocaleString('pt-BR') : '—';
-    document.getElementById('m-canal-sub').innerText = canal.visualizacoes != null
-      ? 'inscritos · ' + Number(canal.visualizacoes).toLocaleString('pt-BR') + ' views' : 'inscritos';
+    // Inscritos de cada canal: o principal (GTA 6) e o RP
+    var numeros = d.canais_numeros || { '1': d.canal || {} };
+    var inscritos = function(id) {
+      var n = numeros[id] || {};
+      return n.inscritos != null ? Number(n.inscritos).toLocaleString('pt-BR') : '—';
+    };
+    document.getElementById('m-canal').innerText = inscritos('1') + ' · ' + inscritos('2');
+    document.getElementById('m-canal-sub').innerText = 'inscritos: GTA 6 · RP';
     verificarTravaCanal();
     document.getElementById('b-dir').innerHTML = 'Diretoria<br>(' + pend.length + ')';
     document.getElementById('b-fila').innerHTML = 'Fila YouTube<br>(' + agendadosAPublicar(ag).length + ')';
-    var limiteEstoque = d.limite_estoque || 9;
+    var limiteEstoque = d.limite_estoque || 12;
     document.getElementById('g-pct').innerText = Math.min(100, Math.round((pend.length / limiteEstoque) * 100)) + '%';
     atualizarStatusEnvios();
   }).catch(function() {});
@@ -151,8 +158,11 @@ function renderizarPlayer() {
   document.getElementById('m-txt').innerHTML = QUADRO_ENVIOS +
     '<div style="font-size:11px; color:#94a3b8; margin-bottom:8px;">Arquivo (' + (idxAtual + 1) + '/' + listaPendentes.length + '): <b>' + nome + '</b></div>' +
     seloFormato(item) +
+    seloRendimento(item) +
     '<video id="player-review" controls autoplay playsinline style="width:100%; max-height:240px; background:#000; border-radius:8px; border:1px solid #334155;" src="/exportacao/' + encodeURIComponent(nome) + '"></video>' +
-    '<select id="sel-canal" onchange="verificarTravaCanal()">' + montarOpcoesCanais() + '</select>' +
+    // Cada vídeo foi feito para o formato de um canal e só vai para ele
+    '<select id="sel-canal" onchange="verificarTravaCanal()"' + (item.canal ? ' disabled title="Este vídeo foi feito para este canal"' : '') + '>' +
+      montarOpcoesCanais(item.canal) + '</select>' +
     '<div id="estrelas-canal"></div>' +
     '<input id="inp-tit" value="' + tit.replace(/"/g, '&quot;') + '">' +
     '<textarea id="inp-desc" rows="2">' + desc + '</textarea>' +
@@ -165,9 +175,9 @@ function renderizarPlayer() {
   atualizarStatusEnvios();
 }
 
-// Estrelas: no padrão dark o canal recebe 1 vídeo longo e 2 Shorts por ciclo, que reinicia às 05:00.
-// Os canais ativos vêm do servidor; hoje a agência publica só no canal principal.
-var CANAIS_PAINEL = [{ id: '1', nome: '1. Viela Vice (Principal - GTA 6)' }];
+// Estrelas: no padrão dark cada canal recebe 1 vídeo longo e 5 Shorts por ciclo, que reinicia às 05:00.
+// Os canais ativos vêm do servidor: o principal (GTA 6) e o RP.
+var CANAIS_PAINEL = [{ id: '1', nome: '1. Viela Vice (Principal - GTA 6)' }, { id: '2', nome: '2. Viela Vice RP (Policia e Fugas)' }];
 
 function canaisAtivos() {
   return (dadosServidor.canais && dadosServidor.canais.length) ? dadosServidor.canais : CANAIS_PAINEL;
@@ -175,13 +185,13 @@ function canaisAtivos() {
 
 function cotaDoCanal(canalId) {
   var cotas = dadosServidor.cotas || {};
-  return cotas[canalId] || { usados: 0, limite: 3, bloqueado: false, verificado: false };
+  return cotas[canalId] || { usados: 0, limite: 6, bloqueado: false, verificado: false };
 }
 
 var NOMES_TIPO = { longo: 'vídeo longo', short: 'Shorts' };
 
 function cotaDoTipo(cota, tipo) {
-  var padrao = (dadosServidor.cota_por_tipo || { longo: 1, short: 2 })[tipo] || 0;
+  var padrao = (dadosServidor.cota_por_tipo || { longo: 1, short: 5 })[tipo] || 0;
   return ((cota.por_tipo || {})[tipo]) || { usados: 0, limite: padrao };
 }
 
@@ -198,11 +208,12 @@ function desenharEstrelas(usados, limite) {
   return html + '</span>';
 }
 
-function montarOpcoesCanais() {
+function montarOpcoesCanais(canalDoVideo) {
   var html = '';
   canaisAtivos().forEach(function(canal) {
     var cota = cotaDoCanal(canal.id);
-    html += '<option value="' + canal.id + '">' + escaparHtml(canal.nome) + ' (' + resumoDoCanal(cota) + ')</option>';
+    html += '<option value="' + canal.id + '"' + (String(canalDoVideo) === String(canal.id) ? ' selected' : '') + '>' +
+      escaparHtml(canal.nome) + ' (' + resumoDoCanal(cota) + ')</option>';
   });
   return html;
 }
@@ -221,7 +232,7 @@ function verificarTravaCanal() {
   painel.innerHTML = '<span>' + situacao + ' · reinicia às 05:00</span>' + desenharEstrelas(cota.usados, cota.limite);
   if (btn.dataset.enviando === '1') return;
 
-  // Padrão dark: o formato antigo não sai, e cada canal recebe 1 longo e 2 Shorts por dia
+  // Padrão dark: o formato antigo não sai, e cada canal recebe 1 longo e 5 Shorts por dia
   var foraDoPadrao = !!item && typeof item === 'object' && item.formato !== 'dark';
   var tipoCompleto = doTipo.usados >= doTipo.limite;
   var bloqueado = foraDoPadrao || !!cota.bloqueado || tipoCompleto;
@@ -321,18 +332,21 @@ function abrirFila() {
 }
 
 function abrirNivel() {
-  var porTipo = dadosServidor.cota_por_tipo || { longo: 1, short: 2 };
-  var horarios = dadosServidor.horarios_por_tipo || { longo: ['17:00'], short: ['12:00', '19:00'] };
-  var html = '<div class="card" style="font-size:12px;">A Beatriz agenda o que você aprova: <b>' + porTipo.longo + ' vídeo longo às ' +
-    horarios.longo.join(' e ') + '</b> e <b>' + porTipo.short + ' Shorts às ' + horarios.short.join(' e às ') + '</b>, por dia. ' +
+  var porTipo = dadosServidor.cota_por_tipo || { longo: 1, short: 5 };
+  var grades = dadosServidor.horarios_por_canal || {};
+  var html = '<div class="card" style="font-size:12px;">A Beatriz agenda o que você aprova: por dia, cada canal recebe <b>' +
+    porTipo.longo + ' vídeo longo</b> e <b>' + porTipo.short + ' Shorts</b>, cada um no seu horário. ' +
     'Cada estrela é um envio; elas reiniciam às 05:00.</div>';
   canaisAtivos().forEach(function(canal) {
     var cota = cotaDoCanal(canal.id);
+    var grade = grades[canal.id] || dadosServidor.horarios_por_tipo ||
+      { longo: ['17:00'], short: ['09:00', '12:00', '15:00', '19:00', '21:00'] };
     var situacao = cota.bloqueado
       ? '<span style="color:#f87171; font-weight:700;">Bloqueado até as 05:00 (' + cota.usados + '/' + cota.limite + ')</span>'
       : (cota.verificado ? 'Hoje: ' + resumoDoCanal(cota) : 'Confirmando envios no YouTube...');
     html += '<div class="card" style="display:flex; justify-content:space-between; align-items:center; gap:12px;">' +
-      '<div><b>' + canal.nome + '</b><div style="font-size:11px; color:#94a3b8;">' + situacao + '</div></div>' +
+      '<div><b>' + canal.nome + '</b><div style="font-size:11px; color:#94a3b8;">Longo às ' + grade.longo.join(' e ') +
+        ' · Shorts às ' + grade.short.join(', ') + '<br>' + situacao + '</div></div>' +
       desenharEstrelas(cota.usados, cota.limite) +
     '</div>';
   });
@@ -610,36 +624,38 @@ document.addEventListener('visibilitychange', function() {
 // ---------- A equipe: cada pessoa do escritório é uma etapa real da produção ----------
 var FUNCOES = {
   bruno: { etapa: 1, titulo: 'Busca dos vídeos virais',
-    descricao: 'Procura no YouTube os vídeos de GTA 6 em português mais vistos da semana, com pelo menos 100 mil visualizações e um por criador. Vídeo em inglês, Short e reportagem de TV ficam de fora.',
+    descricao: 'Procura no YouTube os vídeos em português mais vistos da semana, com pelo menos 100 mil visualizações e um por criador: de GTA 6 para o canal principal e de GTA RP (polícia, fugas e facções) para o canal RP. Os dois canais se revezam, um ciclo para cada. Paulinho o Loko, LOUD Coringa e Bistecone são buscados em todo ciclo; os outros criadores entram por sorteio. Vídeo em inglês ou espanhol, Short, reportagem de TV e conversa sobre o GTA 7 ficam de fora.',
     botao: ['Ver os virais da vez', 'abrirVirais()'] },
   caio: { etapa: 2, titulo: 'Download e computador',
     descricao: 'Baixa só 6 minutos de cada vídeo viral, imagem e som separados. Se o YouTube derrubar a conexão, continua de onde parou, e a parte que chegar cortada é baixada de novo sozinha. Se o trecho tiver pouca fala, tenta o meio do vídeo e guarda isso para não baixar o mesmo trecho de novo. Também cuida do disco e dos arquivos temporários.',
     botao: ['Abrir Suporte T.I.', 'abrirSuporteTI()'] },
   camila: { etapa: 3, titulo: 'Curadoria e auditoria',
-    descricao: 'Confere com a IA de imagem se o vídeo é mesmo GTA 6 e se a fala é em português. No fim, faz a auditoria técnica de cada vídeo pronto (imagem, som e sincronia) antes de ele chegar à Diretoria.',
+    descricao: 'Confere com a IA de imagem se o vídeo é mesmo do jogo do canal (GTA 6 no principal, GTA RP no canal RP) e se a fala é em português. No fim, faz a auditoria técnica de cada vídeo pronto (imagem, som e sincronia) antes de ele chegar à Diretoria.',
     botao: ['Ver os vídeos na Diretoria', 'abrirAvaliacao()'] },
   thiago: { etapa: 4, titulo: 'Roteiro e narração',
     descricao: 'Transcreve a fala do criador, escreve o roteiro com a IA do Google (título, gancho e narração) e grava a narração. Se a IA cair, a produção espera: nenhum vídeo sai sem narração própria.',
     botao: ['Ver a IA no Suporte T.I.', 'abrirSuporteTI()'] },
   lucas: { etapa: 5, titulo: 'Edição dos Shorts',
-    descricao: 'Monta um Short de 45 a 60 segundos com o melhor momento de cada vídeo viral: gancho na tela, legendas, narração no começo, marca da Viela Vice e chamada final.',
+    descricao: 'Monta um Short de menos de 1 minuto com o melhor momento de cada vídeo viral: abre com o momento mais forte, o narrador apresenta a história, volta no meio e fecha com uma pergunta; o jogo ocupa a maior parte da tela, com legendas corrigidas, zoom a cada 2 ou 3 segundos, bipe nos palavrões e a marca e o @ do canal certo.',
     botao: ['Ver os vídeos na Diretoria', 'abrirAvaliacao()'] },
   mariana: { etapa: 6, titulo: 'Edição do Top 5 da semana',
-    descricao: 'Monta o vídeo longo de 8min30 em contagem regressiva, com um trecho de cada vídeo viral, a narração apresentando cada um e o nome do criador na tela.',
+    descricao: 'Monta o vídeo longo de 8min30 em contagem regressiva, com um trecho de cada vídeo viral, a narração apresentando cada um e o nome do criador na tela. Os vídeos que sobram de um ciclo ficam guardados por 4 dias e entram no próximo Top do mesmo canal.',
     botao: ['Ver os vídeos na Diretoria', 'abrirAvaliacao()'] },
   dr_ricardo: { etapa: 7, titulo: 'Diretoria (a sua aprovação)',
     descricao: 'Representa você: todo vídeo pronto espera aqui. Só o que você aprovar vai para o YouTube; o que você rejeitar é apagado.',
     botao: ['Avaliar os vídeos', 'abrirAvaliacao()'] },
   beatriz: { etapa: 8, titulo: 'Publicação e horários',
-    descricao: 'Agenda no YouTube o que foi aprovado: 1 vídeo longo às 17:00 e 2 Shorts, às 12:00 e às 19:00, por dia. Controla a cota do canal e o horário de cada vídeo.',
+    descricao: 'Agenda no YouTube o que foi aprovado, no canal para o qual o vídeo foi feito. Por dia, cada canal recebe 1 vídeo longo e 5 Shorts: no principal o longo às 17:00 e os Shorts às 09:00, 12:00, 15:00, 19:00 e 21:00; no RP tudo uma hora depois. Controla a cota e o horário de cada canal.',
     botao: ['Ver a publicação de hoje', 'abrirNivel()'] }
 };
 
 var BOTOES_DO_PAINEL = [
   ['Diretoria', 'Assistir, aprovar ou rejeitar os vídeos prontos. Aprovar envia ao YouTube no próximo horário livre.'],
   ['Fila YouTube', 'Vídeos já enviados que ainda vão ao ar, com dia e hora.'],
-  ['Publicação', 'Quantos vídeos o canal recebeu hoje: 1 longo e 2 Shorts por dia, cada um no seu horário.'],
+  ['Publicação', 'Quantos vídeos cada canal recebeu hoje: 1 longo e 5 Shorts por dia em cada um, cada vídeo no seu horário.'],
   ['Virais da vez', 'Os vídeos de GTA 6 mais vistos escolhidos no último ciclo, com as visualizações.'],
+  ['Crescimento', 'Quanto cada canal cresceu desde ontem e na semana, os vídeos que mais renderam e os criadores que mais rendem. ' +
+    'Abrir não gasta nada: os números são lidos do YouTube sozinhos, a cada poucas horas.'],
   ['Suporte T.I.', 'Computador (processador, memória e disco), situação da IA do Google e limpeza de temporários.'],
   ['Produzindo / Pausar', 'Liga ou pausa a produção automática. O vídeo em andamento termina normalmente.'],
   ['Atualizar', 'Recarrega os números do painel.'],
@@ -700,6 +716,104 @@ function abrirVirais() {
       '</div></td><td>' + Number(v.visualizacoes || 0).toLocaleString('pt-BR') + ' views</td></tr>';
   }).join('');
   verModal('Virais da vez', explicacao + '<table class="tabela-virais" style="width:100%; border-collapse:collapse;">' + linhas + '</table>');
+}
+
+// Crescimento dos canais: a tela só lê os números que o painel já guardou (abrir não gasta cota do YouTube nem IA)
+function numeroBr(n) {
+  return (n === null || n === undefined) ? '—' : Number(n).toLocaleString('pt-BR');
+}
+
+function variacao(valor) {
+  if (valor === null || valor === undefined) return '<span style="color:#64748b;">—</span>';
+  var cor = valor > 0 ? '#4ade80' : (valor < 0 ? '#f87171' : '#94a3b8');
+  return '<span style="color:' + cor + '; font-weight:700;">' + (valor > 0 ? '▲ +' : (valor < 0 ? '▼ ' : '')) + numeroBr(valor) + '</span>';
+}
+
+// O mesmo criador escrito de jeitos diferentes vira um nome só, como no servidor
+function chaveCriador(nome) {
+  return String(nome || '').replace(/\s*\(.*?\)/g, '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '')
+    .split(/\s+/).filter(Boolean).join(' ');
+}
+
+function linhaDeCrescimento(rotulo, agora, ontem, semana) {
+  return '<tr><td>' + rotulo + '</td><td><b>' + numeroBr(agora) + '</b></td><td>' + variacao(ontem) + '</td><td>' + variacao(semana) + '</td></tr>';
+}
+
+function cartaoDeCrescimento(c) {
+  if (!c.agora) {
+    return '<div class="card"><b>' + escaparHtml(c.nome) + '</b><div style="font-size:12px; color:#94a3b8; margin-top:4px;">' +
+      'Primeira leitura em andamento: os números aparecem aqui em alguns minutos.</div></div>';
+  }
+  var ontem = c.desde_ontem || {}, semana = c.na_semana || {};
+  var pct = Math.min(100, Math.round(100 * (c.agora.inscritos || 0) / (c.meta_inscritos || 1000)));
+  var rende = '';
+  if (c.media_short.videos || c.media_longo.videos) {
+    rende = '<div style="font-size:12px; margin-top:10px;"><b>O que mais rende</b> <span style="color:#94a3b8;">(vídeos com 2 dias ou mais no ar)</span>' +
+      '<div style="color:#cbd5e1; margin-top:4px;">' +
+        (c.media_short.videos ? 'Shorts: média de <b>' + numeroBr(c.media_short.media) + '</b> visualizações (' + c.media_short.videos + ')' : 'Shorts: ainda sem resultado') +
+        ' · ' + (c.media_longo.videos ? 'Tops: média de <b>' + numeroBr(c.media_longo.media) + '</b> (' + c.media_longo.videos + ')' : 'Tops: ainda sem resultado') +
+      '</div>' +
+      (c.criadores.length ? '<ol style="margin:6px 0 0 18px; padding:0; color:#cbd5e1;">' + c.criadores.map(function(cr) {
+        return '<li>' + escaparHtml(cr.nome) + ': média de <b>' + numeroBr(cr.media) + '</b> (' + cr.videos + ' Short' + (cr.videos > 1 ? 's' : '') + ')</li>';
+      }).join('') + '</ol>' : '') + '</div>';
+  }
+  var melhores = c.melhores_da_semana.length ? '<div style="font-size:12px; margin-top:10px;"><b>Melhores da semana</b>' +
+    c.melhores_da_semana.map(function(v) {
+      return '<div style="color:#cbd5e1; margin-top:3px;">' + (v.tipo === 'longo' ? '🎬 ' : '📱 ') + escaparHtml(v.titulo) +
+        ' · <b>' + numeroBr(v.views) + '</b> visualizações · ' + numeroBr(v.likes) + ' curtidas</div>';
+    }).join('') + '</div>' : '';
+  return '<div class="card">' +
+    '<div style="display:flex; justify-content:space-between; align-items:baseline; gap:8px;"><b>' + escaparHtml(c.nome) + '</b>' +
+      '<span style="font-size:11px; color:#38bdf8;">' + escaparHtml(c.arroba) + '</span></div>' +
+    '<table style="width:100%; font-size:12px; margin-top:8px; border-collapse:collapse;">' +
+      '<tr style="color:#94a3b8; font-size:10px;"><td></td><td>Agora</td><td>Desde ontem</td><td>' +
+        (c.na_semana ? 'Desde ' + escaparHtml(c.na_semana.desde) : 'Na semana') + '</td></tr>' +
+      linhaDeCrescimento('Inscritos', c.agora.inscritos, ontem.inscritos, semana.inscritos) +
+      linhaDeCrescimento('Visualizações', c.agora.visualizacoes, ontem.visualizacoes, semana.visualizacoes) +
+      '<tr><td>Vídeos no canal</td><td><b>' + numeroBr(c.agora.videos) + '</b></td><td></td><td></td></tr></table>' +
+    '<div style="height:8px; background:#0f172a; border-radius:4px; overflow:hidden; margin-top:8px;">' +
+      '<div style="height:100%; width:' + pct + '%; background:#facc15;"></div></div>' +
+    '<div style="font-size:10px; color:#94a3b8; margin-top:2px;">' + numeroBr(c.agora.inscritos) + ' de ' + numeroBr(c.meta_inscritos) +
+      ' inscritos para monetizar (' + pct + '%)</div>' +
+    rende + melhores + '</div>';
+}
+
+function abrirCrescimento() {
+  verModal('Crescimento dos canais', '<div class="card" style="text-align:center;">Lendo os números guardados...</div>');
+  requisitarJson('/api/crescimento').then(function(d) {
+    var rodape = '<div style="font-size:11px; color:#94a3b8;">' + (d.medido_em ? 'Última leitura às ' + escaparHtml(d.medido_em) + '. ' : '') +
+      'Os números são lidos do YouTube sozinhos, a cada poucas horas; abrir esta tela não gasta nada. ' +
+      'Não é um histórico: fica só um número por dia da última semana.</div>';
+    verModal('Crescimento dos canais', (d.canais || []).map(cartaoDeCrescimento).join('') + rodape);
+  }).catch(function() {
+    verModal('Crescimento dos canais', '<div class="card" style="text-align:center;">Não foi possível ler os números agora.</div>');
+  });
+}
+
+// Na Diretoria: quanto os vídeos daquele criador costumam render no canal, para saber o que priorizar
+function seloRendimento(item) {
+  if (typeof item !== 'object' || !item) return '';
+  var foco = (dadosServidor.foco || {})[String(item.canal || '1')];
+  if (!foco) return '';
+  var texto, cor = '#475569';
+  if (tipoDoItem(item) === 'longo') {
+    if (!foco.longo.videos) return '';
+    texto = 'Os Tops deste canal fazem em média <b>' + numeroBr(foco.longo.media) + '</b> visualizações (' + foco.longo.videos + ' publicados).';
+  } else {
+    if (!foco.short.videos) return '';
+    var criador = foco.short.criadores[chaveCriador(item.streamer)];
+    if (criador) {
+      var acima = criador.media >= foco.short.media;
+      cor = acima ? '#16a34a' : '#d97706';
+      texto = 'Shorts de <b>' + escaparHtml(criador.nome) + '</b> neste canal: média de <b>' + numeroBr(criador.media) + '</b> visualizações (' +
+        criador.videos + ' vídeo' + (criador.videos > 1 ? 's' : '') + '), <b>' + (acima ? 'acima' : 'abaixo') + '</b> da média do canal (' +
+        numeroBr(foco.short.media) + ').';
+    } else {
+      texto = escaparHtml(item.streamer || 'Este criador') + ' ainda não tem Short com 2 dias no ar neste canal. Média do canal: ' +
+        numeroBr(foco.short.media) + ' visualizações.';
+    }
+  }
+  return '<div class="card" style="border-color:' + cor + '; font-size:11px; margin-bottom:8px; color:#cbd5e1;">📈 ' + texto + '</div>';
 }
 
 // Inicialização

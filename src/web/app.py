@@ -17,10 +17,10 @@ from src.config import (
     DEFAULT_HORARIOS, CANAIS_VIELA_VICE, COTA_DIARIA_CANAL, COTA_POR_TIPO, HORARIOS_POR_TIPO, VIDEO_SPECS
 )
 from src.utils import load_json_safe, save_json_safe, log_terminal, ler_ultimas_linhas
-from src.youtube import cota
+from src.youtube import cota, crescimento
 from src.youtube.uploader import enviar_video_agendado
 from src.pipeline import estado, roteiro, verificador
-from src.youtube.canal import estatisticas_do_canal
+from src.youtube.canal import estatisticas_do_canal, estatisticas_dos_canais
 from src.pipeline.worker import executar_ciclo_producao
 
 # static_folder=None impede que a raiz do projeto (com .env e tokens) seja publicada.
@@ -91,12 +91,30 @@ def calcular_proximo_horario(agendados, horarios_config, canal_id="1", agora: da
     return (agora + timedelta(days=30)).strftime("%Y-%m-%d"), horarios_config[0]
 
 
-def grade_do_tipo(tipo: str) -> list:
-    """Horários de publicação do tipo do vídeo. O arquivo de afiliados pode trocar a grade de cada tipo."""
+def grade_do_tipo(tipo: str, canal_id: str = "1") -> list:
+    """
+    Horários de publicação do tipo do vídeo no canal. O arquivo de afiliados pode trocar a grade:
+    "horarios_por_canal" para cada canal, ou "horarios_por_tipo" (o formato antigo) para o canal principal.
+    """
+    canal_id = str(canal_id)
     afiliados = load_json_safe(AFILIADOS_FILE, {})
-    grades = afiliados.get("horarios_por_tipo") if isinstance(afiliados, dict) else None
+    afiliados = afiliados if isinstance(afiliados, dict) else {}
+    por_canal = afiliados.get("horarios_por_canal")
+    grades = por_canal.get(canal_id) if isinstance(por_canal, dict) else None
+    if not isinstance(grades, dict) and canal_id == "1":
+        grades = afiliados.get("horarios_por_tipo")
     grade = grades.get(tipo) if isinstance(grades, dict) else None
-    return grade if isinstance(grade, list) and grade else HORARIOS_POR_TIPO[tipo]
+    padrao = CANAIS_VIELA_VICE.get(canal_id, CANAIS_VIELA_VICE["1"]).get("horarios_por_tipo") or HORARIOS_POR_TIPO
+    return grade if isinstance(grade, list) and grade else padrao[tipo]
+
+
+def canal_do_video(filename: str, metadados: dict = None) -> str:
+    """Canal para o qual o vídeo foi produzido (o formato dele); os vídeos de antes dos dois canais são do principal."""
+    if metadados is None:
+        metadados = load_json_safe(METADADOS_FILE, {})
+    dados = metadados.get(filename) if isinstance(metadados, dict) and isinstance(metadados.get(filename), dict) else {}
+    canal = str(dados.get("canal") or "1")
+    return canal if canal in CANAIS_VIELA_VICE else "1"
 
 
 def _no_padrao_dark(filename: str) -> bool:
@@ -162,14 +180,18 @@ def api_data():
     for v in novos_videos:
         nome_limpo = v.replace(".mp4", "").replace("-", " ").title()
         dados_corte = metadados.get(v) if isinstance(metadados.get(v), dict) else {}
+        canal_id = canal_do_video(v, metadados)
         pendentes.append({
             "arquivo": v,
             "filename": v,
             "tipo": cota.tipo_do_video(v),
+            "canal": canal_id,
+            "canal_nome": CANAIS_VIELA_VICE[canal_id]["nome"],
             "titulo": dados_corte.get("titulo") or f"{nome_limpo} | GTA 6 #Shorts",
             "descricao": dados_corte.get("descricao") or "Inscreva-se no canal Viela Vice! As histórias mais insanas de GTA 6, narradas. #GTA6 #GTAVI #Shorts",
             "formato": dados_corte.get("formato") or "padrao",
             "roteiro": dados_corte.get("roteiro"),
+            "streamer": dados_corte.get("streamer"),
         })
 
     cotas = cota.resumo()
@@ -180,7 +202,8 @@ def api_data():
         "limite_envios": COTA_DIARIA_CANAL * len(CANAIS_VIELA_VICE),
         "cota_por_tipo": COTA_POR_TIPO,
         "limite_estoque": VIDEO_SPECS["limite_estoque_max"],
-        "canais": [{"id": canal_id, "nome": f"{canal_id}. {info['nome']}"} for canal_id, info in CANAIS_VIELA_VICE.items()],
+        "canais": [{"id": canal_id, "nome": f"{canal_id}. {info['nome']}", "modo": info.get("modo", "historia")}
+                   for canal_id, info in CANAIS_VIELA_VICE.items()],
         "videos": pendentes,
         "pendentes": pendentes,
         "enviando": enviando,
@@ -188,9 +211,20 @@ def api_data():
         "fila": agendados,
         "total_estoque": len(novos_videos),
         "horarios_por_tipo": {tipo: grade_do_tipo(tipo) for tipo in COTA_POR_TIPO},
+        "horarios_por_canal": {canal_id: {tipo: grade_do_tipo(tipo, canal_id) for tipo in COTA_POR_TIPO}
+                               for canal_id in CANAIS_VIELA_VICE},
         "ia": {"roteiro": roteiro.estado_da_ia(), "visao": verificador.estado_da_ia()},
         "canal": estatisticas_do_canal(),
+        "canais_numeros": estatisticas_dos_canais(),
+        # O que mais rende em cada canal, para a Diretoria saber o que priorizar (só lê o que já está guardado)
+        "foco": crescimento.foco_da_diretoria(),
     })
+
+
+@app.route('/api/crescimento')
+def api_crescimento():
+    """Crescimento dos canais e o que mais rende. Só lê os números guardados: abrir não pede nada ao YouTube."""
+    return jsonify(crescimento.resumo())
 
 
 def _reservar_agendamento(filename, titulo, canal_id):
@@ -201,7 +235,7 @@ def _reservar_agendamento(filename, titulo, canal_id):
         if registro is None:
             # Cada tipo tem o seu horário: o longo não toma a vaga dos Shorts e vice-versa
             data_agenda, hora_agenda = calcular_proximo_horario(
-                agendados, grade_do_tipo(cota.tipo_do_video(filename)), canal_id)
+                agendados, grade_do_tipo(cota.tipo_do_video(filename), canal_id), canal_id)
             registro = {"id": len(agendados) + 1, "filename": filename, "data": data_agenda, "horario": hora_agenda}
             agendados.append(registro)
         registro.update({
@@ -318,11 +352,23 @@ def api_aprovar():
             filename, video_path,
             data.get("titulo") or "Momento Épico no GTA 6 #Shorts",
             data.get("descricao") or "",
-            str(data.get("canal")) if str(data.get("canal")) in CANAIS_VIELA_VICE else "1",
+            _canal_da_aprovacao(filename, data.get("canal")),
         )
     finally:
         with _trava_aprovacoes:
             _aprovacoes_em_andamento.discard(filename)
+
+
+def _canal_da_aprovacao(filename: str, pedido) -> str:
+    """
+    Cada vídeo foi feito no formato de um canal e só vai para ele: um vídeo de RP no canal de GTA 6 tiraria
+    o canal do nicho. Vídeo de antes dos dois canais segue o canal pedido, se ele estiver ativo.
+    """
+    metadados = load_json_safe(METADADOS_FILE, {})
+    dados = metadados.get(filename) if isinstance(metadados, dict) and isinstance(metadados.get(filename), dict) else {}
+    if str(dados.get("canal")) in CANAIS_VIELA_VICE:
+        return str(dados["canal"])
+    return str(pedido) if str(pedido) in CANAIS_VIELA_VICE else "1"
 
 
 def _remover_da_fila_local(filename):

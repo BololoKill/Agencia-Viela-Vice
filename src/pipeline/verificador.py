@@ -35,12 +35,17 @@ _ia = {"pausada_ate": 0.0}
 # GTA V e GTA VI têm a mesma interface (minimapa, estrelas, celular) e a IA confunde os dois; a busca já descarta os
 # títulos de GTA 5. Regressão: o mesmo trecho do Paulinho o Loko saiu como GTA VI duas vezes e como GTA V na terceira.
 _GTA_ANTERIOR = re.compile(r"(?i)\b(gta|grand\s+theft\s+auto)\s*(v|5)\b")
+# Qualquer GTA: o GTA RP roda no GTA V (servidores FiveM)
+_QUALQUER_GTA = re.compile(r"(?i)\b(gta|grand\s+theft\s+auto)\b|fivem|five\s*m\b")
 
 # GTA VI saiu em 19/11/2026 e a IA quase não viu o jogo: sem as pistas abaixo ela confundiu um GTA VI com Far Cry 6
 PERGUNTA = (
     "Estas imagens foram tiradas de um vídeo de gameplay. Identifique o jogo que aparece na tela. "
     'Responda somente em JSON: {"jogo": "nome do jogo", "tem_jogo_na_tela": true ou false, '
-    '"e_gta6": true ou false, "confianca": numero de 0 a 1}. '
+    '"e_gta6": true ou false, "confianca": numero de 0 a 1, "legenda_na_imagem": true ou false}. '
+    "legenda_na_imagem é true quando o vídeo já traz legenda de edição escrita na imagem, repetindo a fala do "
+    "streamer (texto grande, colorido ou com contorno, típico de canal de cortes). A legenda pequena do próprio jogo "
+    "nas cenas de história, o chat, menus e mensagens do celular do jogo não contam. "
     "tem_jogo_na_tela é false quando as imagens mostram só anúncio, tela de espera, carregamento ou a câmera do streamer. "
     "e_gta6 só é true quando a maior parte do jogo mostrado é Grand Theft Auto VI, lançado em novembro de 2026: "
     "mundo aberto em Leonida e Vice City, cidade tropical moderna inspirada em Miami, protagonistas Jason e Lucia. "
@@ -49,6 +54,16 @@ PERGUNTA = (
     "numa ilha caribenha) nem com GTA V (Los Santos). Se ficar em dúvida entre GTA VI e outro jogo, use confiança baixa. "
     "Títulos, textos do chat e a câmera do streamer não contam como prova."
 )
+
+
+PERGUNTA_TELA_PARADA = (
+    "Estas imagens são de um trecho de um vídeo de gameplay de GTA. Conte quantas mostram uma tela parada do jogo em "
+    "vez do jogo em ação: o mapa em tela cheia, o menu de pausa, o inventário, a tela de carregamento ou a de escolher "
+    "roupa ou personagem. O celular do personagem, o chat e a câmera do streamer não contam quando o jogo aparece em "
+    'volta. Responda somente em JSON: {"telas_paradas": número}.'
+)
+QUADROS_DO_MOMENTO = 4
+PARTE_PARADA_MAXIMA = 0.75  # 3 das 4 imagens em mapa ou menu: o trecho não serve para Short
 
 
 def _duracao(video) -> float:
@@ -116,14 +131,14 @@ def _veredito(dados):
     return dados
 
 
-def _perguntar_a_ia(quadros: list):
-    """Pergunta qual jogo está na tela, tentando os modelos em ordem. Devolve None se nenhum responder."""
+def _perguntar_a_ia(quadros: list, pergunta: str = PERGUNTA):
+    """Pergunta sobre as imagens (por padrão, qual jogo está na tela), tentando os modelos em ordem. None se nenhum responder."""
     chave = _chave_da_ia()
     if not chave or time.monotonic() < _ia["pausada_ate"]:
         return None
     opcoes_http = types.HttpOptions(timeout=TEMPO_LIMITE_IA_MS, retry_options=types.HttpRetryOptions(attempts=1))
     cliente = genai.Client(api_key=chave, http_options=opcoes_http)
-    conteudo = [types.Part.from_bytes(data=quadro, mime_type="image/jpeg") for quadro in quadros] + [PERGUNTA]
+    conteudo = [types.Part.from_bytes(data=quadro, mime_type="image/jpeg") for quadro in quadros] + [pergunta]
     configuracao = types.GenerateContentConfig(temperature=0, response_mime_type="application/json")
     falha = None
     for modelo in VIDEO_SPECS["modelos_visao"]:
@@ -141,7 +156,7 @@ def _perguntar_a_ia(quadros: list):
     return None
 
 
-def _mostra_outro_jogo(veredito) -> bool:
+def _mostra_outro_jogo(veredito, modo: str = "historia") -> bool:
     """Só recusa com certeza: dúvida, anúncio ou tela de espera seguem para a aprovação humana."""
     if not isinstance(veredito, dict):
         return False
@@ -149,13 +164,39 @@ def _mostra_outro_jogo(veredito) -> bool:
         confianca = float(veredito.get("confianca"))
     except (TypeError, ValueError):
         return False
-    if _GTA_ANTERIOR.search(str(veredito.get("jogo") or "")):
+    jogo = str(veredito.get("jogo") or "")
+    if modo == "rp":
+        # No canal RP o jogo é o GTA V: só sai a imagem que é com certeza de outro jogo
+        return veredito.get("tem_jogo_na_tela") is True and not _QUALQUER_GTA.search(jogo) and confianca >= CONFIANCA_MINIMA
+    if _GTA_ANTERIOR.search(jogo):
         return False
     return veredito.get("tem_jogo_na_tela") is True and veredito.get("e_gta6") is False and confianca >= CONFIANCA_MINIMA
 
 
-def confere_gta6(video, inicio: float = 0.0, duracao: float = None) -> bool:
-    """Diz se a gravação pode virar vídeo. Sem a IA, recusa apenas a imagem claramente sem cor."""
+def momento_em_tela_parada(video, inicio: float, duracao: float) -> bool:
+    """
+    Diz se o trecho escolhido para o Short é quase todo mapa, menu ou tela de carregamento (3 de 4 imagens ou mais).
+    Revisão de 26/11: o Short do helicóptero do LipaoGamer passou uns 45 s na tela do mapa. Sem a IA, não recusa nada.
+    """
+    quadros = extrair_quadros(video, inicio, duracao, quantidade=QUADROS_DO_MOMENTO)
+    if not quadros:
+        return False
+    resposta = _veredito(_perguntar_a_ia(quadros, PERGUNTA_TELA_PARADA))
+    try:
+        paradas = int((resposta or {}).get("telas_paradas"))
+    except (TypeError, ValueError, AttributeError):
+        return False
+    log_terminal(f"[TEMA] Trecho do Short ({inicio:.0f}s a {inicio + duracao:.0f}s): {paradas} de {len(quadros)} "
+                 "imagens em mapa ou menu do jogo.")
+    return paradas >= len(quadros) * PARTE_PARADA_MAXIMA
+
+
+def confere_gta6(video, inicio: float = 0.0, duracao: float = None, modo: str = "historia", detalhes: dict = None) -> bool:
+    """
+    Diz se a gravação pode virar vídeo. Sem a IA, recusa apenas a imagem claramente sem cor.
+    "detalhes" recebe o que mais a IA viu na imagem: "legenda_na_imagem" diz se o vídeo já vem com legenda de edição
+    (canal de cortes); aí ele não vira Short, que ficaria com duas legendas (regressão de 26/11, O Loko Clips).
+    """
     quadros = extrair_quadros(video, inicio, duracao)
     if not quadros:
         log_terminal("[TEMA] Não foi possível ler quadros da gravação para conferir o jogo.")
@@ -169,7 +210,11 @@ def confere_gta6(video, inicio: float = 0.0, duracao: float = None) -> bool:
                      "vale a checagem de cor.")
         return not _imagem_sem_cor(quadros)
     modelo = f", {veredito['modelo']}" if veredito.get("modelo") else ""
-    log_terminal(f"[TEMA] Jogo identificado na imagem: {veredito.get('jogo')} (confiança {veredito.get('confianca')}{modelo}).")
-    if _GTA_ANTERIOR.search(str(veredito.get("jogo") or "")):
+    legenda = veredito.get("legenda_na_imagem") is True
+    if detalhes is not None:
+        detalhes["legenda_na_imagem"] = legenda
+    log_terminal(f"[TEMA] Jogo identificado na imagem: {veredito.get('jogo')} (confiança {veredito.get('confianca')}{modelo})"
+                 + ("; o vídeo já tem legenda de edição na imagem." if legenda else "."))
+    if modo != "rp" and _GTA_ANTERIOR.search(str(veredito.get("jogo") or "")):
         log_terminal("[TEMA] A IA confunde GTA V com GTA VI: o vídeo segue, e a palavra final é sua na Diretoria.")
-    return not _mostra_outro_jogo(veredito)
+    return not _mostra_outro_jogo(veredito, modo)

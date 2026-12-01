@@ -5,6 +5,7 @@ O ciclo usa os vídeos de GTA 6 mais virais da semana: um Short por vídeo e o T
 import json
 import time
 import unittest
+from pathlib import Path
 from collections import namedtuple
 from unittest import mock
 
@@ -13,12 +14,15 @@ from src.pipeline import estado, roteiro, searcher, transcriber, worker
 from src.pipeline.ffmpeg_runner import FFmpegError
 
 Disco = namedtuple("Disco", "total used free")
+SHORTS = worker.VIDEO_SPECS["shorts_por_ciclo"]  # Pedido de 01/12: 5 Shorts e 1 longo por dia em cada canal
 
 ROTEIRO_SHORT = {"titulo": "Ele achou que ia escapar", "gancho": "A FUGA MAIS ABSURDA",
-                 "narracao": "Ele roubou o carro errado na hora errada, e o que veio depois ninguém esperava."}
+                 "narracao": "Ele roubou o carro errado na hora errada, e o que veio depois ninguém esperava.",
+                 "momento_forte": 150.0, "comentarios": [[140.0, "Repara que ele nem viu a viatura chegando ali atrás"]],
+                 "fecho": "E aí, você teria parado na blitz? Comenta aqui!", "correcoes": [["joelheria", "joalheria"]]}
 
 
-def roteiro_compilacao_valido(trechos):
+def roteiro_compilacao_valido(trechos, modo="historia"):
     return {"titulo": "TOP 5 momentos mais insanos de GTA 6", "abertura": "Hoje tem os vídeos mais vistos da semana, se segura que vem coisa.",
             "capitulos": [f"Em {len(trechos) - i}º lugar, {criador} aprontou uma daquelas" for i, (criador, _) in enumerate(trechos)]}
 
@@ -39,7 +43,7 @@ class BaseCiclo(AmbienteIsolado):
         self.segmentos = [{"start": 5.0 + i * 10, "end": 15.0 + i * 10, "text": "fala"} for i in range(34)]
         self.m = {}
         padroes = {
-            "buscar_videos_virais": mock.Mock(side_effect=lambda quantidade, ignorar=(): self.virais[:quantidade]),
+            "buscar_videos_virais": mock.Mock(side_effect=lambda quantidade, ignorar=(), modo="historia": self.virais[:quantidade]),
             "baixar_video": mock.Mock(side_effect=self._baixar),
             "extrair_audio_wav": mock.Mock(),
             "transcrever_audio": mock.Mock(return_value=self.segmentos),
@@ -54,6 +58,7 @@ class BaseCiclo(AmbienteIsolado):
             "auditar_video": mock.Mock(return_value=(True, "ok", 90)),
             "registrar_historico": mock.Mock(),
             "confere_gta6": mock.Mock(return_value=True),
+            "momento_em_tela_parada": mock.Mock(return_value=False),
             # Todo vídeo do canal dark tem roteiro; os testes de falha da IA trocam estas respostas
             "roteiro_short": mock.Mock(return_value=ROTEIRO_SHORT),
             "roteiro_compilacao": mock.Mock(side_effect=roteiro_compilacao_valido),
@@ -96,11 +101,15 @@ class BaseCiclo(AmbienteIsolado):
     def _historico(self):
         return [c.args[0] for c in self.m["registrar_historico"].call_args_list]
 
-    def _criar_estoque(self, shorts=0, longos=0):
-        for i in range(shorts):
-            (self.export_dir / f"short-x-corte{i}.mp4").write_bytes(b"x" * 200_000)
-        for i in range(longos):
-            (self.export_dir / f"longo-x-parte{i}.mp4").write_bytes(b"x" * 200_000)
+    def _criar_estoque(self, shorts=0, longos=0, canal="1"):
+        """Vídeos esperando a Diretoria; os do canal RP levam o canal nos metadados, como a produção faz."""
+        nomes = [f"short-x-c{canal}-corte{i}.mp4" for i in range(shorts)] + [f"longo-x-c{canal}-parte{i}.mp4" for i in range(longos)]
+        for nome in nomes:
+            (self.export_dir / nome).write_bytes(b"x" * 200_000)
+        if canal != "1":
+            metadados = self._metadados()
+            metadados.update({nome: {"canal": canal, "formato": "dark"} for nome in nomes})
+            (self.raiz / "metadados_cortes.json").write_text(json.dumps(metadados), encoding="utf-8")
 
 
 class TestCicloViral(BaseCiclo):
@@ -108,9 +117,10 @@ class TestCicloViral(BaseCiclo):
 
     def test_ciclo_feliz_faz_os_shorts_e_o_top_da_semana(self):
         self.assertTrue(worker.executar_ciclo_producao())
-        self.assertEqual(self.m["renderizar_short"].call_count, 4)
+        self.assertEqual(self.m["renderizar_short"].call_count, SHORTS)
         self.assertEqual(self.m["montar_compilacao"].call_count, 1)
-        self.assertEqual(len(self.m["montar_compilacao"].call_args.args[0]), 5)
+        # A montagem de abertura (um destaque de cada vídeo) e depois os 5 capítulos
+        self.assertEqual(len(self.m["montar_compilacao"].call_args.args[0]), 10)
         self.assertEqual(self.m["renderizar_longo"].call_count, 1)
         self.assertEqual(self._status()["progresso"], 100)
         self.assertIsNone(self._status().get("erro"))
@@ -134,14 +144,31 @@ class TestCicloViral(BaseCiclo):
     def test_um_short_por_video_viral(self):
         worker.executar_ciclo_producao()
         pastas = [c.kwargs["video_original"].parent.name for c in self.m["renderizar_short"].call_args_list]
-        self.assertEqual(pastas, [f"fonte{i}" for i in range(1, 5)], "cada Short vem de um vídeo diferente")
+        self.assertEqual(pastas, [f"fonte{i}" for i in range(1, SHORTS + 1)], "cada Short vem de um vídeo diferente")
 
     def test_top_da_semana_em_contagem_regressiva(self):
         worker.executar_ciclo_producao()
         criadores = [criador for criador, _ in self.m["roteiro_compilacao"].call_args.args[0]]
         self.assertEqual(criadores, [f"Criador {i}" for i in range(5, 0, -1)], "o mais visto fecha o Top")
         pastas = [arquivo.parent.name for arquivo, _, _ in self.m["montar_compilacao"].call_args.args[0]]
-        self.assertEqual(pastas, [f"fonte{i}" for i in range(5, 0, -1)])
+        self.assertEqual(pastas, [f"fonte{i}" for i in range(5, 0, -1)] * 2, "montagem e capítulos na ordem da contagem")
+
+    def test_top_abre_com_a_montagem_dos_destaques_e_cartao_de_cada_posicao(self):
+        """Crítica de editor de 25/11: o Top abria num menu de troca de roupa e não marcava as posições na tela."""
+        worker.executar_ciclo_producao()
+        segmentos = self.m["montar_compilacao"].call_args.args[0]
+        montagem, capitulos = segmentos[:5], segmentos[5:]
+        for (arquivo, ini, fim), (arquivo_cap, ini_cap, fim_cap) in zip(montagem, capitulos):
+            self.assertEqual(arquivo, arquivo_cap)
+            self.assertAlmostEqual(fim - ini, 2.2, places=2)
+            self.assertTrue(ini_cap + 10 <= ini and fim <= fim_cap, "o destaque é reencontrado no capítulo")
+        chamada = self.m["renderizar_longo"].call_args.kwargs
+        self.assertEqual([posicao for _, posicao, _ in chamada["cartoes"]], [5, 4, 3, 2, 1])
+        self.assertAlmostEqual(chamada["cartoes"][0][0], 5 * 2.2, places=2, msg="o 5º lugar começa depois da montagem")
+        self.assertEqual(chamada["creditos"][0][0], chamada["cartoes"][0][0])
+        longo = next(v for k, v in self._metadados().items() if k.startswith("longo-"))
+        self.assertIn("00:00 Abertura: os destaques da semana", longo["descricao"])
+        self.assertIn("00:11 5º lugar: Criador 5", longo["descricao"])
 
     def test_top_mostra_o_nome_de_cada_criador_e_soma_8min30(self):
         worker.executar_ciclo_producao()
@@ -164,7 +191,7 @@ class TestCicloViral(BaseCiclo):
     def test_short_aprovado_guarda_titulo_para_o_painel(self):
         worker.executar_ciclo_producao()
         shorts = [item for nome, item in self._metadados().items() if nome.startswith("short-")]
-        self.assertEqual(len(shorts), 4)
+        self.assertEqual(len(shorts), SHORTS)
         self.assertTrue(all("#Shorts" in item["titulo"] for item in shorts))
 
     def test_trecho_sem_fala_tenta_outro_ponto_do_video(self):
@@ -227,7 +254,7 @@ class TestCicloViral(BaseCiclo):
         self.assertEqual(self.m["renderizar_longo"].call_count, 1)
 
     def test_sem_virais_novos_nao_faz_nada(self):
-        self.m["buscar_videos_virais"].side_effect = lambda quantidade, ignorar=(): []
+        self.m["buscar_videos_virais"].side_effect = lambda quantidade, ignorar=(), modo="historia": []
         self.assertFalse(worker.executar_ciclo_producao())
         self.m["baixar_video"].assert_not_called()
         self.assertIn("Nenhum vídeo viral novo", self._status()["etapa"])
@@ -241,14 +268,14 @@ class TestCicloViral(BaseCiclo):
     def test_quatro_virais_ainda_fecham_o_top(self):
         self.virais = self.virais[:4]
         worker.executar_ciclo_producao()
-        self.assertEqual(len(self.m["montar_compilacao"].call_args.args[0]), 4)
+        self.assertEqual(len(self.m["montar_compilacao"].call_args.args[0]), 8)
         self.assertEqual(self.m["renderizar_longo"].call_args.kwargs["titulo_tela"], "TOP 4 DA SEMANA")
 
     def test_trecho_nunca_passa_do_fim_do_arquivo_baixado(self):
         self.m["obter_duracao_audio"].return_value = 100.0
         worker.executar_ciclo_producao()
         self.m["montar_compilacao"].assert_not_called()
-        self.assertEqual(self.m["renderizar_short"].call_count, 4)
+        self.assertEqual(self.m["renderizar_short"].call_count, SHORTS)
 
     def test_video_sem_fala_e_deixado_de_lado(self):
         self.m["transcrever_audio"].return_value = []
@@ -259,14 +286,19 @@ class TestCicloViral(BaseCiclo):
     def test_falha_no_top_nao_perde_os_shorts(self):
         self.m["renderizar_longo"].side_effect = FFmpegError("longo", 1, "x")
         self.assertTrue(worker.executar_ciclo_producao())
-        self.assertEqual(self.m["renderizar_short"].call_count, 4)
-        self.assertNotIn("v5", self._historico(), "o vídeo que só entraria no Top volta a concorrer")
+        self.assertEqual(self.m["renderizar_short"].call_count, SHORTS)
+        # O Top falhou: os 5 vídeos esperam o próximo Top na reserva, todos já com Short feito
+        reserva = json.loads((self.raiz / "reserva_virais.json").read_text(encoding="utf-8"))
+        self.assertEqual({vid: item["short_feito"] for vid, item in reserva.items()},
+                         {"v1": True, "v2": True, "v3": True, "v4": True, "v5": True})
 
     def test_todos_os_videos_falham_nao_marca_como_concluido(self):
         self.m["renderizar_short"].side_effect = FFmpegError("legendas", 1, "Unable to open")
         self.m["renderizar_longo"].side_effect = FFmpegError("legendas", 1, "Unable to open")
         self.assertFalse(worker.executar_ciclo_producao())
-        self.m["registrar_historico"].assert_not_called()
+        # Nada se perde: os vídeos baixados ficam na reserva para o próximo ciclo tentar de novo
+        reserva = json.loads((self.raiz / "reserva_virais.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(reserva), 5)
         self.assertEqual(self._status()["erro"]["categoria"], "render")
         self.assertIn("legendas", self._status()["erro"]["mensagem"])
 
@@ -344,7 +376,7 @@ class TestVideoQueRendeShortOuTop(BaseCiclo):
         self.assertTrue(worker.executar_ciclo_producao())
         criadores = {c for c, _ in self.m["roteiro_compilacao"].call_args.args[0]}
         self.assertEqual(criadores, {f"Criador {i}" for i in range(2, 7)}, "o Top 5 fecha com o próximo viral")
-        self.assertEqual(self.m["renderizar_short"].call_count, 4)
+        self.assertEqual(self.m["renderizar_short"].call_count, SHORTS)
         self.assertIn("v1", self._historico(), "o vídeo sem momento não volta na próxima busca")
         memoria = json.loads((self.raiz / "trechos_sem_fala.json").read_text(encoding="utf-8"))
         self.assertEqual(set(memoria["v1"]), {"360", "1800"})
@@ -356,13 +388,51 @@ class TestVideoQueRendeShortOuTop(BaseCiclo):
         self.m["transcrever_audio"].side_effect = [so_top] + [self.segmentos] * 10
         original = worker._corte_do_short
         with mock.patch.object(worker, "_corte_do_short",
-                               side_effect=lambda falas, bloqueios: [] if falas and falas[0]["text"] == "so para o top"
-                               else original(falas, bloqueios)):
+                               side_effect=lambda falas, bloqueios, **kw: [] if falas and falas[0]["text"] == "so para o top"
+                               else original(falas, bloqueios, **kw)):
             self.assertTrue(worker.executar_ciclo_producao())
         streamers = [c.kwargs["streamer"] for c in self.m["renderizar_short"].call_args_list]
         self.assertEqual(streamers, [f"Criador {i}" for i in range(2, 6)], "o 5º vídeo ganhou a vaga do Short")
         criadores = {c for c, _ in self.m["roteiro_compilacao"].call_args.args[0]}
         self.assertEqual(criadores, {f"Criador {i}" for i in range(1, 6)})
+
+    def test_video_com_legenda_de_edicao_na_imagem_entra_so_no_top(self):
+        """Regressão de 26/11: o Short do O Loko Clips saiu com duas legendas, a nossa e a do canal de cortes."""
+        def conferir(arquivo, modo="historia", detalhes=None):
+            if detalhes is not None:
+                detalhes["legenda_na_imagem"] = arquivo.parent.name == "fonte1"
+            return True
+
+        self.m["confere_gta6"].side_effect = conferir
+        self.assertTrue(worker.executar_ciclo_producao())
+        streamers = [c.kwargs["streamer"] for c in self.m["renderizar_short"].call_args_list]
+        self.assertEqual(streamers, [f"Criador {i}" for i in range(2, 6)], "a vaga do Short passa para o próximo vídeo")
+        criadores = {c for c, _ in self.m["roteiro_compilacao"].call_args.args[0]}
+        self.assertIn("Criador 1", criadores, "o vídeo com legenda continua no Top")
+        self.assertIn("legenda de edição na imagem", self.log_file.read_text(encoding="utf-8"))
+
+    def test_trecho_quase_todo_mapa_ou_menu_passa_para_o_proximo_trecho(self):
+        """Revisão de 26/11: o Short do helicóptero do LipaoGamer passou uns 45 s na tela do mapa do jogo."""
+        self.m["momento_em_tela_parada"].side_effect = [True] + [False] * 20
+        self.assertTrue(worker.executar_ciclo_producao())
+        conferidos = self.m["momento_em_tela_parada"].call_args_list
+        primeiro = self.m["renderizar_short"].call_args_list[0].kwargs
+        self.assertEqual(primeiro["streamer"], "Criador 1", "o vídeo continua com Short, feito de outro trecho")
+        self.assertNotEqual(conferidos[0].args[1], conferidos[1].args[1])
+        self.assertEqual(primeiro["segmentos"][0]["start"], conferidos[1].args[1], "o Short usa o trecho aprovado")
+        self.assertEqual(self.m["renderizar_short"].call_count, SHORTS)
+        self.assertIn("quase todo mapa ou menu do jogo; tentando outro trecho", self.log_file.read_text(encoding="utf-8"))
+
+    def test_video_com_os_melhores_trechos_em_mapa_ou_menu_entra_so_no_top(self):
+        self.m["momento_em_tela_parada"].side_effect = lambda arquivo, inicio, duracao: arquivo.parent.name == "fonte1"
+        self.assertTrue(worker.executar_ciclo_producao())
+        streamers = [c.kwargs["streamer"] for c in self.m["renderizar_short"].call_args_list]
+        self.assertEqual(streamers, [f"Criador {i}" for i in range(2, 6)], "a vaga do Short passa para o próximo vídeo")
+        do_primeiro = [c for c in self.m["momento_em_tela_parada"].call_args_list if c.args[0].parent.name == "fonte1"]
+        self.assertEqual(len(do_primeiro), worker.TRECHOS_TENTADOS_NO_SHORT, "os melhores trechos foram todos tentados")
+        criadores = {c for c, _ in self.m["roteiro_compilacao"].call_args.args[0]}
+        self.assertIn("Criador 1", criadores, "o vídeo continua no Top")
+        self.assertIn("quase todos mapa ou menu", self.log_file.read_text(encoding="utf-8"))
 
     def test_trecho_do_top_usado_na_conferencia_e_o_do_top_completo(self):
         self.assertAlmostEqual(worker.TRECHO_DO_TOP_S, 102.0)
@@ -487,8 +557,11 @@ class TestMemoriaDosTrechosSemFala(BaseCiclo):
 class TestEstoque(BaseCiclo):
 
     def test_estoque_cheio_nao_baixa_nada(self):
-        self._criar_estoque(shorts=worker.VIDEO_SPECS["limite_shorts"], longos=worker.VIDEO_SPECS["limite_longos"])
+        for canal in worker.CANAIS_VIELA_VICE:
+            self._criar_estoque(shorts=worker.VIDEO_SPECS["limite_shorts"], longos=worker.VIDEO_SPECS["limite_longos"],
+                                canal=canal)
         self.assertFalse(worker.executar_ciclo_producao())
+        self.assertIn("Estoque completo", self._status()["etapa"])
         self.m["buscar_videos_virais"].assert_not_called()
         self.m["baixar_video"].assert_not_called()
 
@@ -502,12 +575,146 @@ class TestEstoque(BaseCiclo):
         self._criar_estoque(longos=worker.VIDEO_SPECS["limite_longos"])
         worker.executar_ciclo_producao()
         self.m["renderizar_longo"].assert_not_called()
-        self.assertEqual(self.m["renderizar_short"].call_count, 4)
-        self.assertEqual(self.m["baixar_video"].call_count, 4, "sem o Top, baixa só o que vira Short")
+        self.assertEqual(self.m["renderizar_short"].call_count, SHORTS)
+        self.assertEqual(self.m["baixar_video"].call_count, SHORTS, "sem o Top, baixa só o que vira Short")
 
     def test_nunca_passa_do_limite_do_estoque(self):
         self._criar_estoque(shorts=worker.VIDEO_SPECS["limite_shorts"] - 1, longos=worker.VIDEO_SPECS["limite_longos"] - 1)
         self.assertEqual(worker.calcular_vagas(), (1, 1))
+
+
+class TestDoisCanais(BaseCiclo):
+    """
+    Pedido de 25/11: o canal Viela Vice RP volta a receber vídeos, no formato dark (hoje, 1 longo e 5 Shorts por dia).
+    Os canais se revezam a cada ciclo, cada um com o seu estoque e o seu formato.
+    """
+
+    def _modos_buscados(self):
+        return [c.kwargs.get("modo") for c in self.m["buscar_videos_virais"].call_args_list]
+
+    def test_ciclos_se_revezam_entre_os_canais(self):
+        for _ in range(3):
+            worker.executar_ciclo_producao()
+        self.assertEqual(self._modos_buscados(), ["historia", "rp", "historia"])
+        canais = {item["canal"] for item in self._metadados().values()}
+        self.assertEqual(canais, {"1", "2"})
+
+    def test_canal_com_estoque_cheio_passa_a_vez(self):
+        self._criar_estoque(shorts=worker.VIDEO_SPECS["limite_shorts"], longos=worker.VIDEO_SPECS["limite_longos"])
+        worker.executar_ciclo_producao()
+        worker.executar_ciclo_producao()
+        self.assertEqual(self._modos_buscados(), ["rp", "rp"], "o principal está cheio: o RP segue produzindo")
+
+    def test_estoque_de_cada_canal_e_separado(self):
+        self._criar_estoque(shorts=2, longos=1)
+        self._criar_estoque(shorts=1, canal="2")
+        self.assertEqual(worker.contar_estoque("1"), (2, 1))
+        self.assertEqual(worker.contar_estoque("2"), (1, 0))
+        self.assertEqual(worker.contar_estoque(), (3, 1))
+        self.assertEqual(worker.calcular_vagas("2"), (SHORTS, 1))
+
+    def test_video_do_rp_sai_com_o_formato_do_rp(self):
+        estado.registrar_canal_da_vez("1")  # O último ciclo foi do principal: agora é a vez do RP
+        self.assertTrue(worker.executar_ciclo_producao())
+        self.assertTrue(all(c.kwargs.get("modo") == "rp" for c in self.m["confere_gta6"].call_args_list))
+        self.assertTrue(all(c.kwargs.get("modo") == "rp" for c in self.m["roteiro_short"].call_args_list))
+        self.assertEqual(self.m["roteiro_compilacao"].call_args.kwargs.get("modo"), "rp")
+        self.assertEqual(self.m["renderizar_longo"].call_args.kwargs["subtitulo_tela"], "OS MAIS VIRAIS DO GTA RP")
+        metadados = self._metadados()
+        self.assertTrue(metadados)
+        for nome, item in metadados.items():
+            with self.subTest(video=nome):
+                self.assertEqual((item["canal"], item["modo"]), ("2", "rp"))
+                self.assertIn("Viela Vice RP", item["descricao"])
+                self.assertIn("#GTARP", item["descricao"])
+        self.assertEqual(self._status()["etapa"].split(":")[0], "Ciclo concluído")
+        self.assertIn("Viela Vice RP", self.log_file.read_text(encoding="utf-8"))
+
+
+class TestReservaParaOTop(BaseCiclo):
+    """
+    Pedido de 25/11: cada busca achava de 1 a 4 vídeos aproveitáveis e o Top, que pede 4, nunca saía.
+    O que já foi baixado e transcrito espera o próximo ciclo do mesmo canal na reserva.
+    """
+
+    def _reserva(self):
+        caminho = self.raiz / "reserva_virais.json"
+        return json.loads(caminho.read_text(encoding="utf-8")) if caminho.exists() else {}
+
+    def _so_alguns_virais(self, *numeros):
+        self.m["buscar_videos_virais"].side_effect = (
+            lambda quantidade, ignorar=(), modo="historia": [viral(n) for n in numeros][:quantidade])
+
+    def test_poucos_virais_ficam_guardados_e_o_top_fecha_no_ciclo_seguinte(self):
+        self._so_alguns_virais(1, 2, 3)
+        worker.executar_ciclo_producao()  # Canal principal: 3 Shorts, Top sem vídeos suficientes
+        self.m["renderizar_longo"].assert_not_called()
+        self.assertEqual(sorted(self._reserva()), ["v1", "v2", "v3"])
+        self.assertTrue(all(item["short_feito"] for item in self._reserva().values()))
+        self.assertTrue(all((self.raiz / "reserva" / f"v{n}.mp4").exists() for n in (1, 2, 3)), "os trechos saem do SSD")
+
+        estado.registrar_canal_da_vez("2")  # O próximo ciclo é do principal de novo
+        self._so_alguns_virais(4, 5)
+        self.m["baixar_video"].reset_mock()
+        self.assertTrue(worker.executar_ciclo_producao())
+        baixados = {c.args[0].rsplit("=", 1)[-1] for c in self.m["baixar_video"].call_args_list}
+        self.assertEqual(baixados, {"v4", "v5"}, "os vídeos da reserva não são baixados de novo")
+        self.assertEqual(self.m["renderizar_longo"].call_count, 1, "o Top fecha com a reserva e os novos")
+        criadores = {c for c, _ in self.m["roteiro_compilacao"].call_args.args[0]}
+        self.assertEqual(criadores, {f"Criador {i}" for i in range(1, 6)})
+        self.assertEqual(self._reserva(), {}, "o que entrou no Top sai da reserva")
+        self.assertFalse(list((self.raiz / "reserva").glob("*.mp4")))
+
+    def test_video_com_short_feito_nao_ganha_outro_short(self):
+        self._so_alguns_virais(1, 2, 3)
+        worker.executar_ciclo_producao()
+        self.m["renderizar_short"].reset_mock()
+        estado.registrar_canal_da_vez("2")
+        self._so_alguns_virais()
+        worker.executar_ciclo_producao()
+        self.m["renderizar_short"].assert_not_called()
+
+    def test_video_so_com_mapa_ou_menu_nos_trechos_nao_tenta_short_de_novo(self):
+        """Ele conta como "Short feito": a busca repõe a vaga e a IA de imagem não é chamada a cada ciclo."""
+        self._so_alguns_virais(1, 2, 3)
+        self.m["momento_em_tela_parada"].side_effect = lambda arquivo, inicio, duracao: arquivo.parent.name == "fonte1"
+        worker.executar_ciclo_producao()
+        self.assertTrue(self._reserva()["v1"]["video_info"]["trechos_em_mapa_ou_menu"])
+        self.assertTrue(all(feito for _, feito in worker.fontes_da_reserva("1")))
+        self.m["momento_em_tela_parada"].reset_mock()
+        self.m["renderizar_short"].reset_mock()
+        estado.registrar_canal_da_vez("2")
+        self._so_alguns_virais()
+        worker.executar_ciclo_producao()
+        self.m["momento_em_tela_parada"].assert_not_called()
+        self.m["renderizar_short"].assert_not_called()
+
+    def test_reserva_de_um_canal_nao_entra_no_outro(self):
+        self._so_alguns_virais(1, 2, 3)
+        worker.executar_ciclo_producao()  # Canal principal
+        self.m["baixar_video"].reset_mock()
+        self._so_alguns_virais(6, 7)
+        worker.executar_ciclo_producao()  # Canal RP
+        criadores_rp = {c.kwargs["streamer"] for c in self.m["renderizar_short"].call_args_list[-2:]}
+        self.assertEqual(criadores_rp, {"Criador 6", "Criador 7"})
+        self.assertEqual({item["canal"] for item in self._reserva().values()}, {"1", "2"})
+
+    def test_video_guardado_ha_mais_de_quatro_dias_sai_da_reserva(self):
+        self._so_alguns_virais(1, 2, 3)
+        worker.executar_ciclo_producao()
+        reserva = self._reserva()
+        antigo = (worker.datetime.now() - worker.timedelta(days=worker.DIAS_RESERVA + 1)).strftime("%Y-%m-%d")
+        reserva["v1"]["em"] = antigo
+        (self.raiz / "reserva_virais.json").write_text(json.dumps(reserva), encoding="utf-8")
+        guardadas = {f.video_info["id"] for f, _ in worker.fontes_da_reserva("1")}
+        self.assertEqual(guardadas, {"v2", "v3"})
+        self.assertNotIn("v1", self._reserva())
+        self.assertFalse((self.raiz / "reserva" / "v1.mp4").exists(), "o trecho vencido sai do SSD")
+
+    def test_reserva_estragada_nao_para_a_producao(self):
+        (self.raiz / "reserva_virais.json").write_text("{ isto não é json", encoding="utf-8")
+        self.assertEqual(worker.fontes_da_reserva("1"), [])
+        self.assertTrue(worker.executar_ciclo_producao())
 
 
 class TestIntervaloComercial(BaseCiclo):
@@ -533,6 +740,12 @@ class TestCanalDark(BaseCiclo):
         chamada = self.m["renderizar_short"].call_args.kwargs
         self.assertEqual(chamada["gancho"], "A FUGA MAIS ABSURDA")
         self.assertEqual(chamada["narracao_roteiro"], ROTEIRO_SHORT["narracao"])
+        # O narrador volta no meio e no fim, a abertura mostra o momento forte e a legenda sai corrigida
+        self.assertEqual(chamada["comentarios"], ROTEIRO_SHORT["comentarios"])
+        self.assertEqual(chamada["fecho"], ROTEIRO_SHORT["fecho"])
+        self.assertEqual(chamada["momento_forte"], 150.0)
+        self.assertEqual(chamada["correcoes"], [["joelheria", "joalheria"]])
+        self.assertEqual(chamada["modo"], "historia")
         titulos = [v["titulo"] for k, v in self._metadados().items() if k.startswith("short-")]
         self.assertIn("Ele achou que ia escapar #Shorts", titulos)
 
@@ -550,7 +763,8 @@ class TestCanalDark(BaseCiclo):
         instantes = [instante for instante, _ in chamada["narracoes"]]
         self.assertEqual(len(instantes), 5)
         self.assertEqual(instantes, sorted(instantes))
-        self.assertEqual(instantes[0], 0.0, "o primeiro trecho é narrado logo depois da abertura")
+        # O 5º lugar começa (e é narrado) logo depois da montagem de abertura, com um destaque de cada vídeo
+        self.assertAlmostEqual(instantes[0], 5 * 2.2, places=2, msg="o primeiro trecho é narrado logo depois da abertura")
         self.assertEqual(instantes, [ini for ini, _, _ in chamada["creditos"]])
 
     def test_roteiro_do_top_recebe_o_que_foi_falado_em_cada_trecho(self):
@@ -560,7 +774,7 @@ class TestCanalDark(BaseCiclo):
     def test_todo_video_pronto_sai_no_formato_dark(self):
         self.assertTrue(worker.executar_ciclo_producao())
         metadados = self._metadados()
-        self.assertEqual(len(metadados), 5)
+        self.assertEqual(len(metadados), SHORTS + 1)
         self.assertTrue(all(v["formato"] == "dark" and v["roteiro"] for v in metadados.values()))
         self.assertTrue(all(c.kwargs["narracao_roteiro"] for c in self.m["renderizar_short"].call_args_list))
         self.assertTrue(self.m["renderizar_longo"].call_args.kwargs["abertura"])
@@ -577,7 +791,7 @@ class TestCanalDark(BaseCiclo):
 
     def test_ia_fora_do_ar_nenhum_video_sai_sem_narracao(self):
         """Regressão: com a IA em 503, longos do ZoiooGamer e do Tonhão saíram sem narração própria."""
-        def ia_caiu(*_):
+        def ia_caiu(*_, **__):
             roteiro._ia["pausada_ate"] = time.monotonic() + roteiro.ESPERA_MAXIMA_ROTEIRO_S + 60
             return None
 
@@ -588,7 +802,10 @@ class TestCanalDark(BaseCiclo):
         self.m["renderizar_longo"].assert_not_called()
         self.assertEqual(self._status()["erro"]["categoria"], "ia_roteiro")
         self.assertEqual(self._metadados(), {})
-        self.m["registrar_historico"].assert_not_called()
+        # Os vídeos já baixados e transcritos esperam a IA voltar na reserva, sem baixar de novo
+        reserva = json.loads((self.raiz / "reserva_virais.json").read_text(encoding="utf-8"))
+        self.assertEqual(sorted(reserva), [f"v{i}" for i in range(1, 6)])
+        self.assertFalse(any(item["short_feito"] for item in reserva.values()))
 
     def test_top_sem_roteiro_nao_sai_no_formato_antigo(self):
         self.m["roteiro_compilacao"].side_effect = None
@@ -600,7 +817,7 @@ class TestCanalDark(BaseCiclo):
     def test_espera_a_ia_voltar_e_narra_o_video(self):
         chamadas = []
 
-        def instavel(*_):
+        def instavel(*_, **__):
             chamadas.append(1)
             if len(chamadas) == 1:
                 roteiro._ia["pausada_ate"] = time.monotonic() + 120
@@ -611,7 +828,7 @@ class TestCanalDark(BaseCiclo):
         with mock.patch.object(roteiro.time, "sleep") as esperar:
             self.assertTrue(worker.executar_ciclo_producao())
         self.assertTrue(any(c.args and c.args[0] > 100 for c in esperar.call_args_list), "esperou a pausa da IA")
-        self.assertEqual(self.m["renderizar_short"].call_count, 4)
+        self.assertEqual(self.m["renderizar_short"].call_count, SHORTS)
         self.assertTrue(all(c.kwargs["narracao_roteiro"] for c in self.m["renderizar_short"].call_args_list))
 
     def test_sem_ia_nem_comeca_a_baixar(self):
@@ -704,7 +921,86 @@ class TestNaoGravaMaisLives(unittest.TestCase):
             self.assertFalse(hasattr(worker, nome), nome)
 
 
+class TestEscolhaDoTop(unittest.TestCase):
+    """
+    Regressão de 01/12: o Top tentava sempre os mesmos 5 mais vistos; 2 deles não tinham trecho bom e ele nunca fechava,
+    com 15 vídeos guardados no canal (7 do mesmo criador). Agora a vaga passa para o próximo da fila.
+    """
+
+    def _fonte(self, numero, visualizacoes, criador=None, com_fala=True):
+        falas = ([{"start": 5.0 + i * 10, "end": 15.0 + i * 10, "text": "fala"} for i in range(34)] if com_fala
+                 else [{"start": 5.0, "end": 15.0, "text": "pouca fala"}])
+        info = {"id": f"v{numero}", "streamer": criador or f"Criador {numero}", "visualizacoes": visualizacoes}
+        return worker.Fonte(info, Path(f"v{numero}.mp4"), falas, [], 360.0)
+
+    def _ids(self, fontes):
+        return [t[0].video_info["id"] for t in worker._escolher_trechos(fontes)]
+
+    def test_quem_nao_tem_trecho_bom_passa_a_vaga_ao_proximo(self):
+        fontes = [self._fonte(1, 900, com_fala=False), self._fonte(2, 800, com_fala=False)]
+        fontes += [self._fonte(n, 700 - n) for n in range(3, 10)]
+        self.assertEqual(self._ids(fontes), ["v3", "v4", "v5", "v6", "v7"])
+
+    def test_um_video_de_cada_criador_primeiro(self):
+        fontes = [self._fonte(1, 900, "LipaoGamer"), self._fonte(2, 850, "LipaoGamer"), self._fonte(3, 800, "LipaoGamer")]
+        fontes += [self._fonte(n, 700 - n) for n in range(4, 8)]
+        self.assertEqual(self._ids(fontes), ["v1", "v4", "v5", "v6", "v7"])
+
+    def test_criador_repetido_completa_o_top_quando_falta_gente(self):
+        fontes = [self._fonte(1, 900, "LipaoGamer"), self._fonte(2, 850, "LipaoGamer")]
+        fontes += [self._fonte(n, 700 - n) for n in range(3, 6)]
+        self.assertEqual(sorted(self._ids(fontes)), ["v1", "v2", "v3", "v4", "v5"])
+
+    def test_com_poucos_videos_com_trecho_o_top_espera(self):
+        fontes = [self._fonte(1, 900, com_fala=False)] + [self._fonte(n, 700 - n) for n in range(2, 5)]
+        self.assertEqual(self._ids(fontes), [])
+
+
+class TestCicloSemNadaParaFazer(BaseCiclo):
+    """Regressão de 01/12: sem vídeo viral novo, o ciclo virava "erro" e voltava a cada 2 min o dia todo."""
+
+    def test_shorts_feitos_e_top_sem_videos_e_espera_nao_erro(self):
+        self.m["buscar_videos_virais"].side_effect = (
+            lambda quantidade, ignorar=(), modo="historia": [viral(n) for n in (1, 2, 3)][:quantidade])
+        self.assertTrue(worker.executar_ciclo_producao())  # 3 Shorts; o Top ainda não fecha com 3 vídeos
+        estado.registrar_canal_da_vez("2")
+        self.m["buscar_videos_virais"].side_effect = lambda quantidade, ignorar=(), modo="historia": []
+        self.m["renderizar_short"].reset_mock()
+        self.assertFalse(worker.executar_ciclo_producao())
+        self.m["renderizar_short"].assert_not_called()
+        self.assertIsNone(self._status().get("erro"))
+        self.assertIn("esperando vídeos virais novos", self._status()["etapa"])
+        self.assertTrue(worker._ciclo_ocioso["sim"])
+        self.assertNotIn("Nenhum vídeo foi aprovado", self.log_file.read_text(encoding="utf-8"))
+
+    def test_sem_viral_nenhum_tambem_e_espera(self):
+        self.m["buscar_videos_virais"].side_effect = lambda quantidade, ignorar=(), modo="historia": []
+        self.assertFalse(worker.executar_ciclo_producao())
+        self.assertTrue(worker._ciclo_ocioso["sim"])
+        self.assertIsNone(self._status().get("erro"))
+
+    def test_ciclo_que_produz_nao_fica_ocioso(self):
+        self.assertTrue(worker.executar_ciclo_producao())
+        self.assertFalse(worker._ciclo_ocioso["sim"])
+
+
 class TestLoopDoVigia(BaseCiclo):
+
+    def _rodar_uma_volta(self, ocioso: bool):
+        def ciclo():
+            worker._ciclo_ocioso["sim"] = ocioso
+            return not ocioso
+
+        with mock.patch.object(worker, "_aguardar") as aguardar, \
+                mock.patch.object(worker, "executar_ciclo_producao", side_effect=ciclo):
+            worker.loop_vigia_continuo(max_iteracoes=1)
+        return aguardar.call_args.args[0]
+
+    def test_ciclo_sem_nada_para_fazer_espera_mais_antes_do_proximo(self):
+        self.assertEqual(self._rodar_uma_volta(ocioso=True), worker.ESPERA_OCIOSA_S)
+
+    def test_ciclo_que_produziu_segue_no_ritmo_normal(self):
+        self.assertEqual(self._rodar_uma_volta(ocioso=False), 30)
 
     def test_espera_cresce_e_tem_teto(self):
         self.assertEqual(worker.calcular_espera(0), 30)

@@ -160,6 +160,15 @@ def publicar_status(**campos):
         save_json_safe(STATUS_VIGIA_FILE, dados)
 
 
+def ultimo_canal():
+    """Canal do último ciclo de produção: os canais se revezam a cada ciclo."""
+    return _ler_status_bruto().get("ultimo_canal")
+
+
+def registrar_canal_da_vez(canal_id: str):
+    publicar_status(ultimo_canal=str(canal_id))
+
+
 def producao_ativa() -> bool:
     dados = load_json_safe(CONTROLE_PRODUCAO_FILE, {})
     return not (isinstance(dados, dict) and dados.get("ativo") is False)
@@ -209,6 +218,7 @@ def ler_status() -> dict:
         "atualizado_em": dados.get("atualizado_em", ""),
         "proxima_tentativa_em": dados.get("proxima_tentativa_em"),
         "virais": dados.get("virais") if isinstance(dados.get("virais"), list) else [],
+        "canal_da_vez": dados.get("ultimo_canal") or "",
     }
 
 

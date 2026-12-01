@@ -2,7 +2,7 @@
 Controle da cota de envios por canal.
 O YouTube é a fonte da verdade: cada ciclo vai das 05:00 às 05:00 e nunca reinicia antes disso.
 Sem confirmação da cota, nenhum envio é liberado.
-No padrão dark cada canal recebe, por ciclo, 1 vídeo longo e 2 Shorts.
+No padrão dark cada canal recebe, por ciclo, 1 vídeo longo e 5 Shorts (6 envios).
 """
 import threading
 import time

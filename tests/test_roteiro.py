@@ -9,9 +9,14 @@ from unittest import mock
 from apoio import AmbienteIsolado
 from src.pipeline import roteiro
 
-SEGMENTOS = [{"text": "mano a polícia tá vindo"}, {"text": "pega o carro pega o carro"}]
+SEGMENTOS = [{"start": 100.0, "end": 104.0, "text": "mano a polícia tá vindo"},
+             {"start": 104.5, "end": 140.0, "text": "pega o carro pega o carro"}]
 SHORT_OK = {"titulo": "Ele achou que ia escapar da polícia", "gancho": "A fuga mais absurda",
-            "narracao": "Ele roubou o carro errado na hora errada, e o que a polícia fez depois ninguém esperava."}
+            "narracao": "Ele roubou o carro errado na hora errada, e o que a polícia fez depois ninguém esperava.",
+            "momento_forte": 30, "fecho": "E aí, você teria fugido desse jeito? Comenta aqui embaixo!",
+            "comentarios": [{"em": 12, "texto": "Repara que ele nem viu a viatura chegando ali atrás"},
+                            {"em": "25s", "texto": "Agora presta atenção no que ele faz com o carro"}],
+            "correcoes": [{"errado": "joelheria", "certo": "joalheria"}, {"errado": "tá", "certo": "TÁ"}]}
 
 
 class BaseRoteiro(AmbienteIsolado):
@@ -65,6 +70,72 @@ class TestRoteiroDoShort(BaseRoteiro):
         self.assertIsNotNone(roteiro.roteiro_short(SEGMENTOS, "X"))
         self.assertEqual(cliente.models.generate_content.call_count, 2)
 
+    def test_instantes_saem_no_tempo_da_live(self):
+        """O roteirista lê os segundos contados do começo do trecho; o editor precisa deles no tempo da live."""
+        self._responder(SHORT_OK)
+        r = roteiro.roteiro_short(SEGMENTOS, "X")
+        self.assertEqual(r["momento_forte"], 130.0)
+        self.assertEqual([c[0] for c in r["comentarios"]], [112.0, 125.0])
+        self.assertEqual(r["fecho"], SHORT_OK["fecho"])
+
+    def test_pedido_traz_o_segundo_de_cada_fala(self):
+        cliente = self._responder(SHORT_OK)
+        roteiro.roteiro_short(SEGMENTOS, "X")
+        pedido = cliente.models.generate_content.call_args.kwargs["contents"][1]
+        self.assertIn("[0s] mano a polícia tá vindo", pedido)
+        self.assertIn("[4s] pega o carro", pedido)
+        self.assertIn("joalheria", pedido, "o roteirista é avisado dos erros da transcrição automática")
+
+    def test_correcoes_da_legenda_viram_pares(self):
+        """Regressão: a legenda saiu com 'JOELHERIA'; trocar só maiúscula por minúscula não é correção."""
+        self._responder(SHORT_OK)
+        self.assertEqual(roteiro.roteiro_short(SEGMENTOS, "X")["correcoes"], [["joelheria", "joalheria"]])
+
+    def test_correcao_que_e_chute_da_ia_fica_de_fora(self):
+        """Regressão de 26/11: "d'endalor" virou "da facção" na legenda, uma fala que o streamer não disse."""
+        self._responder({**SHORT_OK, "correcoes": [{"errado": "d'endalor", "certo": "da facção"},
+                                                   {"errado": "Begazin", "certo": "Bigode"},
+                                                   # Reescritas de frase da revisão do LipaoGamer (26/11)
+                                                   {"errado": "por a gente tirei", "certo": "pra gente chegar"},
+                                                   {"errado": "Ima hurry here", "certo": "I'm arriving here"},
+                                                   {"errado": "humor", "certo": "morro"},
+                                                   {"errado": "Anturma", "certo": "A turma"},
+                                                   {"errado": "de os hospitales", "certo": "dos hospitais"}]})
+        self.assertEqual(roteiro.roteiro_short(SEGMENTOS, "X")["correcoes"],
+                         [["humor", "morro"], ["Anturma", "A turma"], ["de os hospitales", "dos hospitais"]])
+
+    def test_roteiro_que_cita_o_canal_e_pedido_de_novo(self):
+        """Revisão de 26/11: um Short do canal RP abriu com "uma confusão daquelas na Viela Vice", como se fosse a cidade."""
+        for campo, texto in (("narracao", "Segura uma confusão daquelas na Viela Vice! Acusações de traição rolaram soltas."),
+                             ("fecho", "E aí, o que a Viela Vice acha disso? Comenta aqui!"),
+                             ("titulo", "A treta da VielaVice"),
+                             ("comentarios", [{"em": 12, "texto": "Na Viela Vice ninguém escapa dessa confusão toda"},
+                                              SHORT_OK["comentarios"][1]])):
+            with self.subTest(campo=campo):
+                self._responder({**SHORT_OK, campo: texto})
+                self.assertIsNone(roteiro.roteiro_short(SEGMENTOS, "X"))
+
+    def test_narrador_sabe_que_viela_vice_e_o_canal_e_nao_um_lugar(self):
+        self.assertIn("Viela Vice é o nome dos canais, não um lugar do jogo", roteiro.PERSONA)
+
+    def test_pedido_nao_deixa_a_ia_corrigir_o_jeito_de_falar(self):
+        cliente = self._responder(SHORT_OK)
+        roteiro.roteiro_short(SEGMENTOS, "X")
+        pedido = cliente.models.generate_content.call_args.kwargs["contents"][1]
+        self.assertIn("não adivinhe palavras", pedido)
+        self.assertIn("nós tivesse", pedido)
+
+    def test_sem_entradas_do_narrador_a_ia_e_chamada_de_novo(self):
+        """Sem o narrador no meio e no fim, o Short voltaria a ser só o corte da live (conteúdo reutilizado)."""
+        for falta in ({"comentarios": []}, {"fecho": ""}, {"comentarios": [{"em": 999, "texto": "fora do trecho do vídeo"}]}):
+            with self.subTest(falta=falta):
+                self._responder({**SHORT_OK, **falta})
+                self.assertIsNone(roteiro.roteiro_short(SEGMENTOS, "X"))
+
+    def test_momento_forte_fora_do_trecho_fica_de_fora(self):
+        self._responder({**SHORT_OK, "momento_forte": "sem número"})
+        self.assertIsNone(roteiro.roteiro_short(SEGMENTOS, "X")["momento_forte"])
+
     def test_ia_fora_do_ar_pausa_para_nao_atrasar(self):
         falhas = [RuntimeError("503")] * (len(roteiro.VIDEO_SPECS["modelos_texto"]) * roteiro.RODADAS_IA)
         cliente = self._responder(*falhas)
@@ -80,6 +151,22 @@ class TestRoteiroDoShort(BaseRoteiro):
         with mock.patch.object(roteiro.time, "sleep") as esperar:
             self.assertIsNotNone(roteiro.roteiro_short(SEGMENTOS, "X"))
         esperar.assert_called_once_with(roteiro.ESPERA_ENTRE_RODADAS_S)
+
+
+class TestRoteiroDoCanalRP(BaseRoteiro):
+    """O narrador apresenta o GTA RP no canal RP e o GTA 6 no canal principal."""
+
+    def test_prompt_do_short_fala_do_jogo_do_canal(self):
+        with mock.patch.object(roteiro, "_perguntar", return_value=None) as perguntar:
+            roteiro.roteiro_short(SEGMENTOS, "Paulinho o Loko", modo="rp")
+            self.assertIn("GTA RP", perguntar.call_args.args[0])
+            roteiro.roteiro_short(SEGMENTOS, "Alanzoka")
+            self.assertIn("GTA 6", perguntar.call_args.args[0])
+
+    def test_prompt_do_top_fala_do_jogo_do_canal(self):
+        with mock.patch.object(roteiro, "_perguntar", return_value=None) as perguntar:
+            roteiro.roteiro_compilacao([("Paulinho o Loko", "fugiu da polícia")], modo="rp")
+        self.assertIn("vídeos de GTA RP mais vistos da semana", perguntar.call_args.args[0])
 
 
 class TestRoteiroDoTopDaSemana(BaseRoteiro):
@@ -104,6 +191,24 @@ class TestRoteiroDoTopDaSemana(BaseRoteiro):
         self.assertIn('3º lugar, vídeo de Criador B: "ele roubou o carro"', pedido)
         self.assertIn('1º lugar, vídeo de alanzoka: "fugiu pela praia"', pedido)
         self.assertIn("exatamente 3 frases", pedido)
+
+    def test_pedido_do_top_quer_titulo_que_promete_e_abertura_sem_saudacao(self):
+        """Crítica de 25/11: saiu 'As Melhores Dicas e Descobertas no GTA 6 da Semana' e 'Fala galera da Viela Vice!'."""
+        cliente = self._responder(self.OK)
+        roteiro.roteiro_compilacao(self.TRECHOS)
+        pedido = cliente.models.generate_content.call_args.kwargs["contents"][1]
+        self.assertIn("comece com TOP 3", pedido)
+        self.assertIn("sem saudação", pedido)
+
+    def test_titulo_do_top_ganha_os_dois_pontos_depois_do_numero(self):
+        """Revisão de 26/11: saiu 'TOP 5 O flagra mais tenso...', sem os dois pontos."""
+        for titulo, esperado in (("TOP 3 O flagra mais tenso", "TOP 3: O flagra mais tenso"),
+                                 ("TOP 3: A fuga do ano", "TOP 3: A fuga do ano"),
+                                 ("TOP 3 - A fuga do ano", "TOP 3 - A fuga do ano"),
+                                 ("Top 3 momentos insanos", "Top 3: momentos insanos")):
+            with self.subTest(titulo=titulo):
+                self._responder({**self.OK, "titulo": titulo})
+                self.assertEqual(roteiro.roteiro_compilacao(self.TRECHOS)["titulo"], esperado)
 
     def test_quantidade_errada_de_narracoes_e_recusada(self):
         self._responder({**self.OK, "capitulos": self.OK["capitulos"][:2]})

@@ -226,7 +226,7 @@ var FALAS_REUNIAO = {
   lucas: 'Shorts de 45 a 60 s, um por vídeo viral.',
   mariana: 'Top 5 da semana com 8min30 narrados.',
   caio: 'Baixo só 6 min de cada vídeo e cuido do computador.',
-  beatriz: '1 longo às 17h e 2 Shorts às 12h e às 19h.'
+  beatriz: 'Por canal: 1 longo às 17h e 5 Shorts ao longo do dia.'
 };
 
 // ---------- Rotas ----------

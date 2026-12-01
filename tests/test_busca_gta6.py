@@ -1,6 +1,7 @@
 """
 SPEC-004: a matéria-prima são os vídeos de GTA 6 em português mais vistos da semana; lives não são mais gravadas.
 """
+import json
 import unittest
 from unittest import mock
 
@@ -205,6 +206,177 @@ class TestYoutube(BaseBusca):
             self.assertFalse(hasattr(searcher, nome), nome)
 
 
+class TestBuscaDoCanalRP(BaseBusca):
+    """Pedido de 25/11: o canal Viela Vice RP usa os vídeos de GTA RP mais vistos da semana."""
+
+    def test_canal_rp_pega_so_videos_de_roleplay(self):
+        self._configurar(semana=[
+            entrada("rp1", "GTA RP - FUGA DA POLÍCIA NA CIDADE", 900_000),
+            entrada("g6", "GTA 6 o início da gameplay", 800_000),
+            entrada("rp2", "PERSEGUIÇÃO INSANA no GTA 5 RP", 700_000),
+        ])
+        self.assertEqual([v["id"] for v in searcher.buscar_videos_virais(5, modo="rp")], ["rp1", "rp2"])
+
+    def test_canal_principal_nao_pega_video_de_roleplay(self):
+        self._configurar(semana=[entrada("rp1", "GTA 6 RP - FUGA DA POLÍCIA", 900_000),
+                                 entrada("g6", "GTA 6 o início da gameplay", 800_000)])
+        self.assertEqual([v["id"] for v in searcher.buscar_videos_virais(5)], ["g6"])
+
+    def test_canal_rp_busca_pelo_gta_rp(self):
+        self._configurar()
+        searcher.buscar_videos_virais(5, modo="rp")
+        consultas = " ".join(c.args[0] for c in searcher._listar.call_args_list)
+        self.assertIn("GTA+RP", consultas)
+        self.assertNotIn("GTA+6+gameplay", consultas)
+
+    def test_paulinho_coringa_e_bistecone_entram_em_todo_ciclo(self):
+        """Pedido do dono (25/11): os três são buscados sempre, nos dois canais; os outros entram por sorteio."""
+        for modo, jogo in (("historia", "GTA+6"), ("rp", "GTA+RP")):
+            for _ in range(5):
+                with self.subTest(modo=modo):
+                    # Cada volta é uma busca nova, depois da espera entre buscas
+                    searcher.CANDIDATOS_FILE.unlink(missing_ok=True)
+                    self._configurar()
+                    searcher.buscar_videos_virais(5, modo=modo)
+                    consultas = [c.args[0] for c in searcher._listar.call_args_list]
+                    for nome in ("Paulinho+o+Loko", "LOUD+Coringa", "Bistecone"):
+                        self.assertTrue(any(f"{nome}+{jogo}" in url for url in consultas), (modo, nome))
+                    sorteados = {url for url in consultas if not any(n in url for n in ("Paulinho", "Coringa", "Bistecone"))}
+                    criadores = {u.split("search_query=")[1].split("&")[0] for u in sorteados} - {
+                        searcher.quote_plus(q) for q in searcher.MODOS[modo]["consultas"]}
+                    self.assertEqual(len(criadores), searcher.STREAMERS_POR_CICLO - 3, "a busca não cresce além do combinado")
+
+    def test_lista_de_criadores_salva_com_marca_utf8_e_lida(self):
+        """O Bloco de Notas salva com marca UTF-8 (BOM): antes a lista de criadores descobertos era ignorada."""
+        arquivo = self.raiz / "descobertos.json"
+        arquivo.write_bytes("﻿".encode("utf-8") + json.dumps(["Criador Novo"]).encode("utf-8"))
+        from src.utils import load_json_safe
+        self.assertEqual(load_json_safe(arquivo, []), ["Criador Novo"])
+
+    def test_conversa_sobre_o_gta_7_fica_de_fora(self):
+        """Regressão: o BTB SPORTS falando que o GTA 7 só sai daqui a 15 anos virou Short e foi rejeitado (25/11)."""
+        for titulo, modo in (("GTA 7 VAI DEMORAR MUITO? A real sobre o GTA 6", "historia"),
+                             ("GTA VII depois do GTA 6: quando sai?", "historia"),
+                             ("PODCAST sobre o GTA 6 com os amigos", "historia"),
+                             ("GTA RP e o GTA 7: o que muda?", "rp")):
+            with self.subTest(titulo=titulo):
+                self.assertFalse(searcher._titulo_aproveitavel(titulo, modo))
+        self.assertTrue(searcher._titulo_aproveitavel("GTA 6 o início da gameplay", "historia"))
+
+
+class TestAchadosGuardados(BaseBusca):
+    """
+    Regressão de 01/12: o canal RP buscava a cada 2 min o dia todo (302 buscas, 299 vazias). Os achados que sobram
+    ficam para os próximos ciclos, e o YouTube só é consultado de novo depois da espera entre buscas.
+    """
+
+    def test_achados_que_sobram_servem_ao_proximo_ciclo_sem_nova_busca(self):
+        self._configurar(semana=[entrada("a", visualizacoes=900), entrada("b", visualizacoes=800), entrada("c", visualizacoes=700)])
+        self.assertEqual(self._ids(quantidade=1), ["a"])
+        consultas = searcher._listar.call_count
+        self.historico_file.write_text("a\n", encoding="utf-8")  # o ciclo usou o "a"
+        self.assertEqual(self._ids(quantidade=2), ["b", "c"])
+        self.assertEqual(searcher._listar.call_count, consultas, "o YouTube não é consultado de novo")
+
+    def test_busca_vazia_espera_antes_de_consultar_o_youtube_de_novo(self):
+        self._configurar()
+        self.assertEqual(self._ids(), [])
+        consultas = searcher._listar.call_count
+        self.assertEqual(self._ids(), [])
+        self.assertEqual(searcher._listar.call_count, consultas)
+        self.assertRegex(searcher.proxima_busca("historia"), r"^\d\d:\d\d$")
+
+    def test_depois_da_espera_busca_de_novo(self):
+        self._configurar(semana=[entrada("a")])
+        self.assertEqual(self._ids(), ["a"])
+        consultas = searcher._listar.call_count
+        with mock.patch.object(searcher.time, "time", return_value=searcher.time.time() + searcher.ESPERA_ENTRE_BUSCAS_S + 1):
+            self.assertIsNone(searcher.proxima_busca("historia"))
+            self.historico_file.write_text("a\n", encoding="utf-8")
+            self._ids()
+        self.assertGreater(searcher._listar.call_count, consultas)
+
+    def test_lista_velha_e_refeita(self):
+        self._configurar(semana=[entrada("a")])
+        self._ids(quantidade=1)
+        consultas = searcher._listar.call_count
+        with mock.patch.object(searcher.time, "time", return_value=searcher.time.time() + searcher.VALIDADE_DOS_ACHADOS_S + 1):
+            self._ids(quantidade=1)
+        self.assertGreater(searcher._listar.call_count, consultas, "virais novos aparecem: a lista não vale para sempre")
+
+    def test_cada_canal_tem_a_sua_lista(self):
+        self._configurar(semana=[entrada("rp1", "GTA RP - FUGA DA POLÍCIA NA CIDADE", 900_000),
+                                 entrada("g6", "GTA 6 o início da gameplay", 800_000)])
+        self.assertEqual([v["id"] for v in searcher.buscar_videos_virais(5, modo="rp")], ["rp1"])
+        self.assertEqual([v["id"] for v in searcher.buscar_videos_virais(5, modo="historia")], ["g6"])
+
+    def test_achados_ficam_guardados_para_depois_de_reiniciar(self):
+        self._configurar(semana=[entrada("a"), entrada("b", canal="Canal a")])
+        self._ids(quantidade=1)
+        guardados = json.loads(searcher.CANDIDATOS_FILE.read_text(encoding="utf-8"))
+        self.assertEqual([e["id"] for e in guardados["historia"]["itens"]], ["a", "b"])
+
+
+class TestTituloOriginal(unittest.TestCase):
+    """
+    Regressão de 01/12: pedidos em inglês, 28 de 40 vídeos brasileiros chegavam com o título traduzido e caíam no
+    filtro de português. A busca pede os resultados num idioma para o qual o YouTube não traduz títulos.
+    """
+
+    def test_busca_pede_o_titulo_original(self):
+        with mock.patch.object(searcher.yt_dlp, "YoutubeDL") as ydl:
+            ydl.return_value.__enter__.return_value.extract_info.return_value = {"entries": []}
+            searcher._listar("https://www.youtube.com/results?search_query=GTA+RP")
+        opcoes = ydl.call_args.args[0]
+        self.assertEqual(opcoes["extractor_args"], {"youtube": {"lang": [searcher.IDIOMA_DOS_TITULOS]}})
+        self.assertNotIn(searcher.IDIOMA_DOS_TITULOS, ("en", "pt", "pt-PT", "es"), "nesses o YouTube traduz títulos")
+        self.assertGreaterEqual(opcoes["playlistend"], 40)
+
+    def test_titulos_brasileiros_reais_entram(self):
+        """Títulos originais da busca de 01/12, todos recusados pela lista antiga."""
+        for titulo in ("FIZ UM ATAQUE na FAVELA no GTA RP 😱 (Paulinho o LOKO)", "VOU TER 2 DOURADAS no GTA RP 😱 (Paulinho o LOKO)",
+                       "FINALMENTE ELE ME ENTREGOU A DOURADA do PD? GTA RP (Paulinho o LOKO)",
+                       "PEGUEI O CAPIROTO? | Kakashi RP (GTA RP)", "ABRI uma FAVELA no GTA RP  GrinshOdoido",
+                       "MEU INIMIGO VIROU ISSO no GTA RP 😱 (Paulinho o LOKO)"):
+            with self.subTest(titulo=titulo):
+                self.assertTrue(searcher._titulo_aproveitavel(titulo, "rp"))
+        for titulo in ("PAULINHO DEU FUGA NA POLICIA no GTA 6 😱 (Paulinho O LOKO)", "ME TORNEI O MAIOR LADRÃO DO GTA 6",
+                       "PAULINHO O LOKO VS ISHOWSPEED FAZENDO RACHA NO GTA 6!"):
+            with self.subTest(titulo=titulo):
+                self.assertTrue(searcher._titulo_aproveitavel(titulo, "historia"))
+
+    def test_titulos_de_outros_idiomas_ficam_de_fora(self):
+        for titulo in ("I Turned JASON Into a YN in GTA 6..", "never mess with serious roleplayers in gta rp...",
+                       "Ich bin zurück in GTA 5 RP!", "Je M'infiltre Dans Un Serveur de Garçon sur GTA RP !",
+                       "Играю в GTA RP НО НЕ ПОНИМАЮ НИ СЛОВА", "【GTA ROLEPLAY】Lulu Day - END #KurosawaFamily",
+                       "10 Years of GTA RP has led to this....*spoiler free*"):
+            with self.subTest(titulo=titulo):
+                self.assertFalse(searcher._titulo_aproveitavel(titulo, "rp"))
+        self.assertFalse(searcher._titulo_aproveitavel("CARRYMINATI PLAYS GTA VI | NO PROMOTIONS", "historia"))
+
+
+class TestTituloEmEspanhol(unittest.TestCase):
+    """Regressão de 25/11: o vídeo em espanhol do Twinqtv passou pelo título e foi baixado duas vezes."""
+
+    def test_titulo_em_espanhol_fica_de_fora(self):
+        for titulo in ("Compré un Tesla Roadster para TROLLEAR a la Policía en GTA 5 RP",
+                       "GTA 6 - el mejor momento con la policía y los amigos",
+                       # Regressão: o DjMaRiiO passou pela primeira lista de palavras (25/11)
+                       "GTA 6 | DÍA 1 MODO HISTORIA (31% JUEGO COMPLETO) PRIMER DIRECTO OFICIAL - DjMaRiiO",
+                       # Regressão: o Fede Vigevani passou pelo título e gastou 24 min de download (25/11)
+                       "JUGUÉ GTA 6 POR PRIMERA VEZ"):
+            with self.subTest(titulo=titulo):
+                modo = "rp" if "RP" in titulo else "historia"
+                self.assertFalse(searcher._titulo_aproveitavel(titulo, modo))
+
+    def test_titulo_brasileiro_continua_valendo(self):
+        for titulo, modo in (("GTA RP - FUGA DA POLÍCIA NA CIDADE", "rp"), ("PERSEGUIÇÃO INSANA no GTA 5 RP com os amigos", "rp"),
+                             ("GTA 6 SEGUNDO DIA! Paulinho o LOKO", "historia"), ("CAÇANDO TESOURO! - GRAND THEFT AUTO 6 - Parte 2", "historia"),
+                             ("GTA 6 em português: o início da história", "historia")):
+            with self.subTest(titulo=titulo):
+                self.assertTrue(searcher._titulo_aproveitavel(titulo, modo))
+
+
 class TestDownloadDoVideo(AmbienteIsolado):
 
     def _opcoes_usadas(self, **kw):
@@ -249,6 +421,13 @@ class TestDownloadDoVideo(AmbienteIsolado):
         argumentos = juntar.call_args.args[0]
         self.assertEqual(argumentos[argumentos.index("-c") + 1], "copy")
         self.assertEqual(arquivo.name, "live_bruta.mp4")
+        # Regressão de 26/11 (voz de 3 a 8 s depois da boca): o som é recodificado no corte, para começar no instante
+        # pedido; a imagem vem copiada (recodificar 6 min seria lento) e de preferência em MP4, que guarda o corte certo
+        imagem, som = opcoes
+        self.assertTrue(som["force_keyframes_at_cuts"])
+        self.assertEqual(som["external_downloader_args"]["ffmpeg_o"], downloader.QUALIDADE_SOM_TRECHO)
+        self.assertNotIn("force_keyframes_at_cuts", imagem)
+        self.assertTrue(imagem["format"].startswith("bestvideo[height<=720][ext=mp4]"))
 
 
 class TestIdiomaDoAudio(AmbienteIsolado):

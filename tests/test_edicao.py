@@ -38,6 +38,101 @@ class TestPalavras(unittest.TestCase):
         palavras = edicao.palavras_dos_segmentos([seg(0.0, 1.0, "porra")])
         self.assertEqual(palavras[0]["texto"], "p***a")
 
+    def test_palavrao_fica_marcado_para_virar_bipe(self):
+        palavras = edicao.palavras_dos_segmentos([seg(0.0, 2.0, "caralho, mano!")])
+        self.assertEqual([p["palavrao"] for p in palavras], [True, False])
+
+
+class TestCorrecaoDaLegenda(unittest.TestCase):
+    """Regressão de 25/11: as legendas saíram com 'JOELHERIA', 'UM ZOOLOGIO' e 'DE OS HOSPITALES'."""
+
+    def _corrigir(self, texto, correcoes):
+        return edicao.aplicar_correcoes(edicao.palavras_dos_segmentos([seg(10.0, 10.0 + len(texto.split()), texto)]),
+                                        correcoes)
+
+    def test_troca_a_palavra_ouvida_errado_no_mesmo_tempo(self):
+        palavras = self._corrigir("vou assaltar a joelheria agora", [["joelheria", "joalheria"]])
+        self.assertEqual([p["texto"] for p in palavras], ["vou", "assaltar", "a", "joalheria", "agora"])
+        self.assertEqual((palavras[3]["inicio"], palavras[3]["fim"]), (13.0, 14.0))
+
+    def test_varias_palavras_viram_outras_sem_mudar_o_tempo_total(self):
+        palavras = self._corrigir("saiu de os hospitales correndo", [["de os hospitales", "dos hospitais"]])
+        self.assertEqual([p["texto"] for p in palavras], ["saiu", "dos", "hospitais", "correndo"])
+        self.assertEqual((palavras[1]["inicio"], palavras[2]["fim"]), (11.0, 14.0))
+
+    def test_mantem_a_pontuacao_e_corrige_acento(self):
+        palavras = self._corrigir("toca musica mexicana!", [["musica", "música"], ["mexicana", "mexicana"]])
+        self.assertEqual([p["texto"] for p in palavras], ["toca", "música", "mexicana!"])
+
+    def test_correcao_quebrada_e_ignorada(self):
+        palavras = self._corrigir("olha isso", [None, ["so um"], ["", "x"], ["olha isso de novo e de novo", "y"]])
+        self.assertEqual([p["texto"] for p in palavras], ["olha", "isso"])
+
+
+class TestMomentosDoShortNarrado(unittest.TestCase):
+    """Abertura forte, entradas do narrador e ritmo de imagem do Short no padrão dos canais grandes."""
+
+    def setUp(self):
+        self.falas = [seg(float(t), t + 2.5, "a gente vai sair daqui agora") for t in range(0, 40, 3)]
+        self.falas[10] = seg(30.0, 32.5, "a polícia bateu no carro!")
+        self.palavras = edicao.palavras_dos_segmentos(self.falas)
+        self.trechos = edicao.calcular_trechos_uteis(self.palavras)
+
+    def test_abertura_mostra_o_momento_que_o_roteiro_pediu(self):
+        inicio, fim = edicao.momento_da_abertura(self.falas, self.palavras, self.trechos, instante=24.5)
+        self.assertAlmostEqual(inicio, 24.0 - 0.15, places=2)
+        self.assertLessEqual(fim - inicio, edicao.ABERTURA_FORTE_MAXIMA_S)
+        self.assertGreaterEqual(fim - inicio, edicao.ABERTURA_FORTE_MINIMA_S)
+
+    def test_sem_pedido_usa_a_fala_mais_forte(self):
+        inicio, _ = edicao.momento_da_abertura(self.falas, self.palavras, self.trechos)
+        self.assertAlmostEqual(inicio, 30.0 - 0.15, places=2)
+
+    def test_abertura_nao_repete_o_comeco_do_video(self):
+        """O momento do começo já passa logo em seguida: a abertura escolhe outro."""
+        inicio, _ = edicao.momento_da_abertura(self.falas, self.palavras, self.trechos, instante=1.0)
+        self.assertGreater(edicao.tempo_editado_aproximado(inicio, self.trechos), 6.0)
+
+    def test_abertura_evita_tela_preta(self):
+        inicio, fim = edicao.momento_da_abertura(self.falas, self.palavras, self.trechos, instante=30.5,
+                                                 bloqueios=[(29.0, 33.0)])
+        self.assertFalse(inicio < 33.0 and fim > 29.0)
+
+    def test_narrador_entra_num_respiro_da_fala_longe_das_pontas(self):
+        fps = 30
+        pontos = edicao.pontos_de_pausa([20.0, 21.0], self.trechos, self.falas, fps)
+        total = edicao.duracao_trechos(self.trechos) * fps
+        self.assertEqual(len(pontos), 2)
+        fins_de_frase = {round(edicao.remapear_tempo(s["end"], self.trechos) * fps) for s in self.falas
+                         if edicao.remapear_tempo(s["end"], self.trechos) is not None}
+        for quadro, _ in pontos:
+            self.assertGreaterEqual(quadro, 6 * fps)
+            self.assertLessEqual(quadro, total - 5 * fps)
+        self.assertTrue(all(q in fins_de_frase or q in self._emendas(fps) for q, _ in pontos))
+        self.assertGreaterEqual(pontos[1][0] - pontos[0][0], edicao.DISTANCIA_ENTRE_ENTRADAS_S * fps)
+
+    def _emendas(self, fps):
+        emendas, acumulado = set(), 0.0
+        for ini, fim in self.trechos[:-1]:
+            acumulado += fim - ini
+            emendas.add(int(round(acumulado * fps)))
+        return emendas
+
+    def test_enquadramento_muda_a_cada_dois_ou_tres_segundos(self):
+        """Regressão: o Short do alanzoka passou 60 s sem nenhuma troca de imagem."""
+        fps = 30
+        grupos = edicao.agrupar_legendas(self.palavras, self.trechos)
+        total = int(edicao.duracao_trechos(self.trechos) * fps)
+        batidas = edicao.batidas_de_zoom(grupos, set(), total, fps)
+        self.assertEqual(batidas[0][0], 0)
+        self.assertEqual(batidas[-1][1], total)
+        for (ini, fim, zoom), (proximo, _, zoom_seguinte) in zip(batidas, batidas[1:]):
+            self.assertEqual(fim, proximo)
+            self.assertNotEqual(zoom, zoom_seguinte)
+        self.assertTrue(all(fim - ini <= edicao.BATIDA_MAXIMA_S * fps + 1 for ini, fim, _ in batidas[:-1]))
+        forte = next(b for b in batidas if b[0] <= round(edicao.remapear_tempo(30.0, self.trechos) * fps) < b[1])
+        self.assertEqual(forte[2], edicao.ZOOM_ENFASE, "a palavra forte ganha o zoom mais fechado")
+
 
 class TestTrechosUteis(unittest.TestCase):
 
@@ -223,6 +318,35 @@ class TestGancho(unittest.TestCase):
         self.assertLessEqual(len(linhas), 2)
         self.assertTrue(all(len(l) <= 16 for l in linhas))
 
+    def test_titulo_nao_deixa_palavra_sozinha_na_linha(self):
+        """Regressão: saiu 'FUGA IMPOSSÍVEL NO / GTA!', com uma palavra sozinha embaixo."""
+        self.assertEqual(edicao.quebrar_linhas("FUGA IMPOSSÍVEL NO GTA!"), ["FUGA IMPOSSÍVEL", "NO GTA!"])
+
+    def test_linha_nao_termina_em_palavra_que_pede_continuacao(self):
+        linhas = edicao.quebrar_linhas("ELE FUGIU DA POLÍCIA DE NOVO", max_chars=18)
+        self.assertNotIn(linhas[0].split()[-1], {"DA", "DE"})
+
+    def test_quebra_mede_em_pixels_quando_pedido(self):
+        larguras = {"A": 10, "B": 50}
+        medir = lambda linha: sum(larguras.get(c, 5) for c in linha)
+        linhas = edicao.quebrar_linhas("A A A BB", max_chars=110, max_linhas=2, medir=medir)
+        self.assertEqual(" ".join(linhas), "A A A BB")
+        self.assertTrue(all(medir(l) <= 110 for l in linhas))
+
+    def test_fala_longa_e_dividida_rapido(self):
+        """Revisão de 26/11: testar todas as combinações travava a montagem com uma fala longa (34 palavras)."""
+        import time
+        texto = " ".join(["palavra"] * 34)
+        inicio = time.monotonic()
+        linhas = edicao.quebrar_linhas(texto, max_chars=33, max_linhas=10)
+        self.assertLess(time.monotonic() - inicio, 2.0)
+        self.assertEqual(" ".join(linhas), texto)
+        self.assertTrue(all(len(l) <= 33 for l in linhas))
+
+    def test_texto_que_nao_cabe_continua_cortado_como_antes(self):
+        linhas = edicao.quebrar_linhas("UMA FRASE GRANDE DEMAIS PARA CABER EM DUAS LINHAS", max_chars=12)
+        self.assertEqual(len(linhas), 2)
+
     def test_nome_falado_remove_parenteses(self):
         self.assertEqual(edicao.nome_falado("Davy Jones (Gameplayrj)"), "Davy Jones")
 
@@ -322,7 +446,7 @@ class TestPublicacao(unittest.TestCase):
         self.assertGreater(len(descricoes), 1)
 
     def test_hashtags_nao_falam_mais_de_live_nem_de_gta_rp(self):
-        for hashtags in edicao.HASHTAGS_ROTATIVAS:
+        for hashtags in edicao.MODOS["historia"]["hashtags_shorts"]:
             self.assertNotIn("Live", hashtags)
             self.assertNotIn("GTARP", hashtags)
 
@@ -371,6 +495,24 @@ class TestPadraoDeMonetizacao(unittest.TestCase):
     def test_fala_curta_demais_nao_vira_short(self):
         falas = [seg(i * 3.0, i * 3.0 + 2.5, "a polícia chegou mano") for i in range(12)]  # 30 s de fala
         self.assertEqual(edicao.selecionar_melhores_cortes(falas, duracao_alvo=55.0, max_cortes=2), [])
+
+
+class TestPublicacaoDoCanalRP(unittest.TestCase):
+    """Pedido de 25/11: os vídeos do canal Viela Vice RP saem com o convite e as hashtags do GTA RP."""
+
+    def test_short_do_rp(self):
+        descricao = edicao.montar_publicacao("A FUGA", "Paulinho o Loko", modo="rp")["descricao"]
+        self.assertIn("Viela Vice RP", descricao)
+        self.assertIn("#GTARP", descricao)
+        self.assertNotIn("#GTA6", descricao)
+
+    def test_top_do_rp(self):
+        dados = edicao.montar_publicacao_compilacao([{"streamer": "Paulinho o Loko", "url": "https://youtu.be/a"}], modo="rp")
+        self.assertIn("GTA RP", dados["titulo"])
+        self.assertIn("#GTARP", dados["descricao"])
+
+    def test_canal_principal_continua_com_os_textos_do_gta_6(self):
+        self.assertIn("#GTA6", edicao.montar_publicacao("A FUGA", "Alanzoka")["descricao"])
 
 
 if __name__ == "__main__":

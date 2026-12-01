@@ -169,8 +169,8 @@ class TestRenderizadorE2E(AmbienteIsolado):
         self._renderizar()
         total = renderer.obter_duracao_audio(self.final)
         lado = renderer.MARCA_SHORT + 2 * renderer.ARO_MARCA
-        centro_x = 1080 - 30 - lado // 2
-        topo = renderer.TOPO_GAMEPLAY + 24
+        centro_x = 1080 - renderer.MARGEM_MARCA_SHORT - lado // 2
+        topo = renderer.Y_MARCA_SHORT
         for instante in (0.3, total / 2, total - 0.3):
             with self.subTest(instante=instante):
                 quadro = quadro_rgb(self.final, instante, 1080, 1920)
@@ -222,6 +222,128 @@ class TestRenderizadorE2E(AmbienteIsolado):
                 self._renderizar()
         self.assertEqual(list(self.export_dir.glob("*.mp4")), [])
         self.assertEqual(list(self.bruto_dir.iterdir()), [])
+
+
+class TestShortNarradoE2E(AmbienteIsolado):
+    """
+    Pedido de 25/11 (crítica de editor): abertura com o momento forte, o narrador de volta no meio e no fim
+    sem cobrir o streamer, palavrão com bipe e o som abaixo de -1 dB. O jogo é um tom de 440 Hz, a abertura
+    narrada 330 Hz, as outras falas do narrador 600 Hz e o bipe 1000 Hz.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.cta = gerar_audio(self.raiz / "cta.mp3", duracao=3)
+        for nome, valor in (("CTA_AUDIO", self.cta), ("PRESET_FINAL", "ultrafast")):
+            patcher = mock.patch.object(renderer, nome, valor)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for nome, efeito in (("criar_narração_intro", lambda _s, destino, **_kw: gerar_audio(destino)),
+                             ("_gerar_tts_com_retentativa", self._voz_do_narrador)):
+            patcher = mock.patch.object(renderer, nome, side_effect=efeito)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.clip = gerar_clipe(self.raiz / "live.mp4", duracao=46)
+        self.segmentos = []
+        for i in range(20):
+            texto = ["olha", "só", "caralho" if i == 15 else "a", "polícia"]
+            self.segmentos.append({
+                "start": 1.0 + 2 * i, "end": 3.0 + 2 * i, "text": " ".join(texto),
+                "words": [{"word": f" {p}", "start": 1.0 + 2 * i + j * 0.5, "end": 1.4 + 2 * i + j * 0.5}
+                          for j, p in enumerate(texto)],
+            })
+        self.final = self.export_dir / "short-paulinho-narrado.mp4"
+
+    @staticmethod
+    def _voz_do_narrador(texto, destino, rate="+0%"):
+        subprocess.run(["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=600:duration=1.5", str(destino)],
+                       check=True, capture_output=True)
+        return destino
+
+    def _niveis(self, frequencia) -> np.ndarray:
+        """Nível (dB) da faixa estreita em volta da frequência, a cada 0,1 s do Short."""
+        bruto = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-i", str(self.final), "-vn", "-ac", "1", "-ar", "8000",
+             "-af", f"bandpass=f={frequencia}:width_type=h:w=10", "-f", "s16le", "-"], capture_output=True).stdout
+        sinal = np.frombuffer(bruto, dtype=np.int16).astype(np.float64)
+        janelas = sinal[: len(sinal) // 800 * 800].reshape(-1, 800)
+        return 20 * np.log10(np.sqrt((janelas ** 2).mean(axis=1)) + 1e-9)
+
+    def _renderizar(self, **extra):
+        opcoes = {"comentarios": [(14.0, "Repara que ele nem viu a viatura"), (27.0, "Agora vem a parte boa")],
+                  "fecho": "E aí, você teria fugido? Comenta aqui!", "momento_forte": 33.2, "modo": "rp", **extra}
+        with mock.patch.object(renderer, "_renderizar_final", wraps=renderer._renderizar_final) as final:
+            renderer.renderizar_short(self.clip, self.segmentos, "Paulinho o Loko", self.final, gancho="A FUGA", **opcoes)
+        pecas = final.call_args.args[0]
+        inicios, posicao = [], 0
+        for _, quadros in pecas:
+            inicios.append(posicao / 30)
+            posicao += quadros
+        return pecas, inicios
+
+    def _volume(self, inicio, duracao, frequencia, largura=30):
+        resultado = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostdin", "-ss", f"{inicio:.3f}", "-t", f"{duracao:.3f}", "-i", str(self.final),
+             "-af", f"bandpass=f={frequencia}:width_type=h:w={largura},volumedetect", "-f", "null", "-"],
+            capture_output=True, text=True, errors="replace")
+        return float(re.search(r"max_volume: (-?[\d.]+|-inf)", resultado.stderr).group(1).replace("-inf", "-200"))
+
+    def test_estrutura_abertura_forte_narrador_no_meio_e_fecho(self):
+        pecas, inicios = self._renderizar()
+        nomes = [arquivo.name.split("_")[0] for arquivo, _ in pecas]
+        self.assertEqual(nomes, ["parte0", "intro", "parte1", "pausa0", "parte2", "pausa1", "parte3", "fecho"])
+        self.assertLessEqual(pecas[0][1], 90, "a abertura forte tem no máximo 3 s")
+        medida = ffmpeg_runner.medir_linha_do_tempo(self.final)
+        self.assertAlmostEqual(medida["video_s"], sum(q for _, q in pecas) / 30, delta=0.05)
+        self.assertAlmostEqual(medida["audio_s"], medida["video_s"], delta=0.08)
+        self.assertLessEqual(medida["video_s"], renderer.DURACAO_MAXIMA_SHORT + 0.1)
+        self.assertEqual(list(self.bruto_dir.iterdir()), [], "nenhum arquivo de trabalho fica para trás")
+
+        # A abertura forte vem com o som do próprio vídeo; a narração de abertura entra depois dela
+        self.assertGreater(self._volume(0.3, 1.0, 440), -30)
+        self.assertGreater(self._volume(inicios[1] + 0.4, 1.0, 330), -30)
+        # Nas entradas do narrador o jogo para (sem som do streamer) e só a voz dele toca (o whoosh dura 0,35 s).
+        # A faixa estreita em 440 Hz separa o jogo (uns -11 dB, ou -26 dB se só abaixado) do resto da voz de 600 Hz.
+        for indice in (3, 5, 7):
+            with self.subTest(peca=nomes[indice]):
+                meio = inicios[indice] + 0.4
+                self.assertGreater(self._volume(meio, 1.0, 600), -30)
+                self.assertLess(self._volume(meio, 1.0, 440, largura=5), -40)
+        # O streamer continua com o som dele entre as entradas do narrador
+        self.assertGreater(self._volume(inicios[4] + 0.5, 1.0, 440), -30)
+
+    def test_palavrao_vira_bipe(self):
+        self._renderizar()
+        niveis = self._niveis(1000)
+        self.assertGreater(niveis.max() - np.median(niveis), 30, "o bipe aparece onde estava o palavrão")
+
+    def test_sem_palavrao_nao_tem_bipe(self):
+        for seg in self.segmentos:
+            seg["words"][2]["word"] = " a"
+        self._renderizar()
+        niveis = self._niveis(1000)
+        self.assertLess(niveis.max() - np.median(niveis), 20)
+
+    def test_som_nunca_passa_de_menos_1_db(self):
+        """Regressão: os Shorts do Paulinho saíram com pico real de +0,2 e +0,6 dB."""
+        self._renderizar()
+        resultado = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-nostats", "-i", str(self.final), "-af", "ebur128=peak=true", "-f", "null", "-"],
+            capture_output=True, text=True, errors="replace").stderr
+        pico = float(re.search(r"Peak:\s+(-?[\d.]+) dBFS", resultado[resultado.rfind("Summary:"):]).group(1))
+        self.assertLessEqual(pico, -1.0)
+
+    def test_narracao_longa_tira_a_entrada_do_meio_mas_nunca_passa_de_um_minuto(self):
+        def voz_longa(texto, destino, rate="+0%"):
+            subprocess.run(["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=600:duration=9", str(destino)],
+                           check=True, capture_output=True)
+            return destino
+
+        with mock.patch.object(renderer, "_gerar_tts_com_retentativa", side_effect=voz_longa):
+            pecas, _ = self._renderizar()
+        self.assertLessEqual(sum(q for _, q in pecas) / 30, renderer.DURACAO_MAXIMA_SHORT + 0.1)
+        nomes = [arquivo.name.split("_")[0] for arquivo, _ in pecas]
+        self.assertLess(nomes.count("pausa0") + nomes.count("pausa1"), 2)
 
 
 class TestVideoLongoE2E(AmbienteIsolado):
@@ -277,7 +399,8 @@ class TestVideoLongoE2E(AmbienteIsolado):
         saida = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
                                          "stream=width,height,pix_fmt", "-of", "json", str(self.final)])
         stream = json.loads(saida)["streams"][0]
-        self.assertEqual((stream["width"], stream["height"], stream["pix_fmt"]), (1280, 720, "yuv420p"))
+        # Montado em 720p e entregue em 1080p: o YouTube dá ao 1080p uma versão de qualidade bem maior
+        self.assertEqual((stream["width"], stream["height"], stream["pix_fmt"]), (1920, 1080, "yuv420p"))
         medida = ffmpeg_runner.medir_linha_do_tempo(self.final)
         self.assertAlmostEqual(medida["video_s"], 20.0, delta=0.1)
         self.assertAlmostEqual(medida["audio_s"], medida["video_s"], delta=0.08)
@@ -329,15 +452,51 @@ class TestVideoLongoE2E(AmbienteIsolado):
             self.assertEqual(ffmpeg_runner.detectar_intervalos_comerciais("live.mp4"), [])
 
     def test_marca_dagua_tem_aro_claro_do_inicio_ao_fim(self):
-        """A marca precisa aparecer sobre qualquer imagem da live, inclusive na abertura e no encerramento."""
+        """
+        A marca precisa aparecer sobre qualquer imagem da live, inclusive na abertura e no encerramento.
+        Ela fica embaixo, à direita: em cima, à direita, tampava a câmera do streamer (crítica de 25/11).
+        """
         renderer.renderizar_longo(self.clip, 1.0, 20.0, "Luqueta", 1, self.final)
         lado = renderer.MARCA_LONGO + 2 * renderer.ARO_MARCA
-        centro_x = 1280 - 24 - lado // 2
+        escala = renderer.LARGURA_FINAL_LONGO / renderer.LARGURA_LONGO
+        centro_x = int((renderer.LARGURA_LONGO - renderer.MARGEM_MARCA_LONGO - lado / 2) * escala)
+        topo_do_aro = int((renderer.ALTURA_LONGO - renderer.MARGEM_MARCA_LONGO - lado + renderer.ARO_MARCA / 2) * escala)
         for instante in (0.5, 10.0, 19.5):
             with self.subTest(instante=instante):
-                quadro = quadro_rgb(self.final, instante, 1280, 720)
-                aro = quadro[24 + renderer.ARO_MARCA // 2 + 1, centro_x - 1:centro_x + 2].mean()
+                quadro = quadro_rgb(self.final, instante, 1920, 1080)
+                aro = quadro[topo_do_aro + 1, centro_x - 1:centro_x + 2].mean()
                 self.assertGreater(aro, 200)
+
+    def test_faixa_final_fica_acima_da_marca_e_do_arroba(self):
+        """Revisão de 26/11: a faixa do canal RP, mais larga, passava por cima do @VielaViceRP_GTA6."""
+        from PIL import ImageFont
+        fonte = ImageFont.truetype(str(renderer.FONTE_TITULO), 44)
+        largura = fonte.getlength("CURTA E SE INSCREVA NO VIELA VICE RP!") + 2 * 16
+        base_da_faixa = renderer.Y_CHAMADA_LONGO + 44 + 16
+        topo_do_arroba = renderer.ALTURA_LONGO - renderer.MARGEM_MARCA_LONGO - (renderer.MARCA_LONGO + 2 * renderer.ARO_MARCA) - 8 - 30
+        self.assertLess(base_da_faixa, topo_do_arroba)
+        self.assertLess(largura, renderer.LARGURA_LONGO - 40, "a faixa cabe na largura do vídeo")
+
+    def test_cartao_de_cada_posicao_com_whoosh(self):
+        def tts(texto, destino, rate="+0%"):
+            subprocess.run(["ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=880:duration=1", str(destino)],
+                           check=True, capture_output=True)
+            return destino
+
+        with mock.patch.object(renderer, "_gerar_tts_com_retentativa", side_effect=tts), \
+                mock.patch.object(renderer, "_codificar", wraps=renderer._codificar) as codificar:
+            renderer.renderizar_longo(self.clip, 1.0, 20.0, "GTA 6", 1, self.final, abertura="Top da semana",
+                                      narracoes=[(4.0, "Quinto lugar"), (12.0, "Quarto lugar")],
+                                      cartoes=[(4.0, 5, "Paulinho o Loko"), (12.0, 4, "Davy Jones (Gameplayrj)")])
+        argumentos = codificar.call_args.args[0]
+        grafo = " ".join(argumentos)
+        for texto in ("5º LUGAR", "PAULINHO O LOKO", "4º LUGAR", "DAVY JONES"):
+            self.assertIn(texto, grafo)
+        self.assertIn(str(renderer.WHOOSH_PATH), argumentos)
+        self.assertEqual(codificar.call_args.kwargs["taxa"], renderer.TAXA_LONGO)
+        medida = ffmpeg_runner.medir_linha_do_tempo(self.final)
+        self.assertAlmostEqual(medida["audio_s"], medida["video_s"], delta=0.08)
+        self.assertEqual(medida["pacotes_amontoados"], 0)
 
     def test_tela_preta_e_retirada_do_longo(self):
         renderer.renderizar_longo(self.clip, 1.0, 20.0, "Luqueta", 2, self.final, bloqueios=[(8.0, 12.0)])
@@ -439,13 +598,25 @@ class TestTopDaSemanaE2E(AmbienteIsolado):
             renderer.montar_compilacao([], self.compilacao)
         self.assertFalse(self.compilacao.exists())
 
+    def test_cada_video_chega_no_mesmo_volume(self):
+        """Regressão de 25/11: o 1º lugar do Top (alanzoka) saiu uns 7 dB mais baixo que os outros vídeos."""
+        baixo = self.raiz / "baixo.mp4"
+        subprocess.run(["ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=10",
+                        "-f", "lavfi", "-i", "sine=frequency=660:duration=10,volume=0.5",
+                        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac", str(baixo)],
+                       check=True, capture_output=True)
+        renderer.montar_compilacao([(self.videos[0], 1.0, 6.0), (baixo, 1.0, 6.0)], self.compilacao)
+        alto, fraco = self._volume_em(self.compilacao, 1.0, 3.0, 440), self._volume_em(self.compilacao, 6.0, 3.0, 660)
+        self.assertLess(abs(alto - fraco), 2.0, f"440 Hz em {alto} dB e 660 Hz em {fraco} dB")
+
 
 class TestCodificadorDoVideoFinal(AmbienteIsolado):
 
     def _renderizar_final(self, disponivel, efeito=None):
         with mock.patch.object(renderer, "quick_sync_disponivel", return_value=disponivel), \
                 mock.patch.object(renderer, "executar_ffmpeg", side_effect=efeito) as ffmpeg:
-            renderer._renderizar_final(Path("intro.mp4"), Path("conteudo.mp4"), 900, Path("final.mp4"))
+            renderer._renderizar_final([(Path("intro.mp4"), 450), (Path("conteudo.mp4"), 450)], Path("final.mp4"),
+                                       gancho="A FUGA", streamer="Luqueta")
         return [c.args[0] for c in ffmpeg.call_args_list]
 
     def test_usa_a_placa_intel_quando_disponivel(self):
@@ -466,8 +637,43 @@ class TestCodificadorDoVideoFinal(AmbienteIsolado):
 
     def _tempos_limite(self, disponivel, efeito=None, quadros=15300):
         with mock.patch.object(renderer, "quick_sync_disponivel", return_value=disponivel),                 mock.patch.object(renderer, "executar_ffmpeg", side_effect=efeito) as ffmpeg:
-            renderer._renderizar_final(Path("intro.mp4"), Path("conteudo.mp4"), quadros, Path("final.mp4"))
+            renderer._renderizar_final([(Path("conteudo.mp4"), quadros)], Path("final.mp4"))
         return [c.kwargs.get("timeout") for c in ffmpeg.call_args_list]
+
+    def test_fala_do_narrador_nunca_sai_cortada(self):
+        """Revisão de 26/11: a abertura do Short do alanzoka saiu cortada em '...NO CHINELO DO'."""
+        falas = ["Alanzoka estava navegando tranquilamente quando um detalhe gráfico inesperado no chinelo do "
+                 "personagem chamou toda a sua atenção.", " ".join(["inacreditavelmente"] * 34)]
+        for fala in falas:
+            with self.subTest(palavras=len(fala.split())):
+                grafo = " ".join(renderer._legenda_do_narrador(fala))
+                for palavra in set(renderer.limpar_texto_filtro(fala.upper()).split()):
+                    self.assertIn(palavra, grafo)
+        linhas, tamanho = renderer._linhas_do_narrador(falas[0].upper())
+        self.assertEqual(" ".join(linhas), falas[0].upper())
+        self.assertGreaterEqual(tamanho, 38, "a fala comum continua com letra grande")
+
+    def test_limitador_nao_devolve_o_pico_a_zero_db(self):
+        """Regressão: o alimiter vem com o nível automático ligado e os Shorts saíam com pico acima de 0 dB."""
+        grafo = " ".join(self._renderizar_final(False)[0])
+        self.assertIn("alimiter=limit=0.70:level=0", grafo)
+        self.assertNotIn("aresample=176400", grafo, "voltar de 4x de amostras recriava o pico (26/11)")
+
+    def test_marca_e_convite_sao_os_do_canal_certo(self):
+        """Regressão: o Short do canal RP saía com 'NO VIELA VICE!' e o @ errado (@VielaVice) dos dois canais."""
+        with mock.patch.object(renderer, "quick_sync_disponivel", return_value=False), \
+                mock.patch.object(renderer, "executar_ffmpeg") as ffmpeg:
+            renderer._renderizar_final([(Path("a.mp4"), 900), (Path("b.mp4"), 90)], Path("final.mp4"), gancho="A FUGA",
+                                       streamer="Paulinho o Loko", modo="rp", fim_abertura_s=5.0, inicio_fecho_s=30.0)
+        grafo = " ".join(ffmpeg.call_args.args[0])
+        self.assertIn("@VielaViceRP_GTA6", grafo)
+        self.assertIn("NO VIELA VICE RP", grafo)
+        self.assertNotIn("@VielaVice'", grafo)
+        self.assertIn("PAULINHO O LOKO", grafo)
+        with mock.patch.object(renderer, "quick_sync_disponivel", return_value=False), \
+                mock.patch.object(renderer, "executar_ffmpeg") as ffmpeg:
+            renderer._renderizar_final([(Path("a.mp4"), 900)], Path("final.mp4"), gancho="A FUGA")
+        self.assertIn("@VielaViceOfc", " ".join(ffmpeg.call_args.args[0]))
 
     def test_placa_intel_travada_e_percebida_cedo(self):
         """Regressão: a placa travou 36 min num longo de 8min30 antes de o sistema desistir dela."""
@@ -557,6 +763,52 @@ class TestSincroniaDeFalaEImagem(AmbienteIsolado):
         for i, instante in enumerate(imagem):
             distancia = min(abs(instante - s) for s in som)
             self.assertLessEqual(distancia, 0.05, f"corte {i}: imagem em {instante:.3f}s longe do som")
+
+
+class TestEntregaEntreDiscos(unittest.TestCase):
+    """
+    Regressão de 25/11: com o trabalho no SSD (D:) e os vídeos prontos no HD (C:), a troca direta de nome
+    falhava com WinError 17 e o Short do alanzoka foi perdido.
+    """
+
+    def setUp(self):
+        import tempfile
+        self.pasta = Path(tempfile.mkdtemp(prefix="viela entrega "))
+        self.addCleanup(__import__("shutil").rmtree, self.pasta, ignore_errors=True)
+        self.pronto = self.pasta / "trabalho" / "final_1.mp4"
+        self.pronto.parent.mkdir()
+        self.pronto.write_bytes(b"video pronto")
+        self.destino = self.pasta / "exportacao" / "short-a.mp4"
+
+    def test_disco_diferente_copia_e_depois_da_o_nome_final(self):
+        import errno
+        import os
+        troca_real = os.replace
+        chamadas = []
+
+        def trocar(origem, destino):
+            chamadas.append(Path(origem).name)
+            if len(chamadas) == 1:  # A troca direta de nome entre discos diferentes falha
+                raise OSError(errno.EXDEV, "O sistema não pode mover o arquivo para uma unidade de disco diferente")
+            return troca_real(origem, destino)
+
+        with mock.patch.object(renderer.os, "replace", side_effect=trocar):
+            renderer.entregar(self.pronto, self.destino)
+        self.assertEqual(chamadas, ["final_1.mp4", "short-a.mp4.parcial"])
+        self.assertEqual(self.destino.read_bytes(), b"video pronto")
+        self.assertFalse(self.pronto.exists(), "o arquivo de trabalho sai do SSD")
+        self.assertEqual([p.name for p in self.destino.parent.iterdir()], ["short-a.mp4"], "nada pela metade fica na pasta")
+
+    def test_mesmo_disco_so_troca_o_nome(self):
+        renderer.entregar(self.pronto, self.destino)
+        self.assertEqual(self.destino.read_bytes(), b"video pronto")
+        self.assertFalse(self.pronto.exists())
+
+    def test_outro_erro_nao_e_escondido(self):
+        with mock.patch.object(renderer.os, "replace", side_effect=PermissionError("arquivo em uso")):
+            with self.assertRaises(PermissionError):
+                renderer.entregar(self.pronto, self.destino)
+        self.assertTrue(self.pronto.exists())
 
 
 if __name__ == "__main__":

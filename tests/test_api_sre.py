@@ -158,7 +158,9 @@ class TestPainelDoCanalDark(BaseApi):
 
     def test_painel_recebe_a_grade_de_cada_tipo_e_nao_tem_mais_financeiro(self):
         dados = self.client.get("/api/data").get_json()
-        self.assertEqual(dados["horarios_por_tipo"], {"short": ["12:00", "19:00"], "longo": ["17:00"]})
+        self.assertEqual(dados["horarios_por_tipo"],
+                         {"short": ["09:00", "12:00", "15:00", "19:00", "21:00"], "longo": ["17:00"]})
+        self.assertEqual(dados["limite_envios"], 12, "6 por canal, nos dois canais (pedido de 01/12)")
         self.assertNotIn("financeiro", dados)
 
     def test_painel_recebe_os_virais_da_vez(self):
@@ -171,6 +173,31 @@ class TestPainelDoCanalDark(BaseApi):
         for rota in ("/tema_agencia.css", "/escritorio_img"):
             with self.subTest(rota=rota):
                 self.assertEqual(self.client.get(rota).status_code, 404)
+
+
+class TestDiretoriaComDoisCanais(BaseApi):
+    """Pedido de 25/11: cada vídeo da Diretoria mostra para qual canal foi feito."""
+
+    def test_cada_video_traz_o_seu_canal(self):
+        rp = self.export_dir / "short-rp-corte1.mp4"
+        rp.write_bytes(b"x" * 1000)
+        (self.raiz / "metadados_cortes.json").write_text(
+            json.dumps({rp.name: {"canal": "2", "formato": "dark", "titulo": "A FUGA #Shorts"}}), encoding="utf-8")
+        videos = {v["arquivo"]: v for v in self.client.get("/api/data").get_json()["videos"]}
+        self.assertEqual((videos[rp.name]["canal"], videos[rp.name]["canal_nome"]), ("2", "Viela Vice RP (Policia e Fugas)"))
+        self.assertEqual(videos[self.video.name]["canal"], "1", "vídeo de antes dos dois canais é do principal")
+
+    def test_painel_recebe_os_numeros_dos_dois_canais(self):
+        numeros = {"1": {"inscritos": 5}, "2": {"inscritos": 340}}
+        with mock.patch.object(web, "estatisticas_dos_canais", return_value=numeros):
+            self.assertEqual(self.client.get("/api/data").get_json()["canais_numeros"], numeros)
+
+    def test_grade_de_cada_canal_pode_ser_trocada(self):
+        (self.raiz / "afiliados.json").write_text(json.dumps({"horarios_por_canal": {"2": {"short": ["14:00", "21:00"]}}}),
+                                                 encoding="utf-8")
+        self.assertEqual(web.grade_do_tipo("short", "2"), ["14:00", "21:00"])
+        self.assertEqual(web.grade_do_tipo("longo", "2"), ["18:00"])
+        self.assertEqual(web.grade_do_tipo("short", "1"), ["09:00", "12:00", "15:00", "19:00", "21:00"])
 
 
 class TestArquivoPresoPeloPlayer(BaseApi):

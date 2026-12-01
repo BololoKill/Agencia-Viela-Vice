@@ -56,6 +56,21 @@ class TestDecisao(AmbienteIsolado):
             self.assertTrue(verificador.confere_gta6("live.mp4"))
         self.assertIn(verificador.VIDEO_SPECS["modelos_visao"][0], log.call_args.args[0])
 
+    def test_legenda_de_edicao_na_imagem_volta_nos_detalhes(self):
+        """Regressão de 26/11: vídeo de canal de cortes já vem legendado e o Short saía com duas legendas."""
+        veredito = {"jogo": "GTA V", "tem_jogo_na_tela": True, "e_gta6": False, "confianca": 0.9}
+        for legenda, esperado in ((True, True), (False, False), (None, False)):
+            with self.subTest(legenda=legenda):
+                detalhes = {}
+                with mock.patch.object(verificador, "extrair_quadros", return_value=[COLORIDO] * 3), \
+                        mock.patch.object(verificador, "_perguntar_a_ia", return_value={**veredito, "legenda_na_imagem": legenda}):
+                    self.assertTrue(verificador.confere_gta6("live.mp4", modo="rp", detalhes=detalhes))
+                self.assertEqual(detalhes["legenda_na_imagem"], esperado)
+
+    def test_pergunta_separa_legenda_de_edicao_da_legenda_do_jogo(self):
+        self.assertIn('"legenda_na_imagem"', verificador.PERGUNTA)
+        self.assertIn("A legenda pequena do próprio jogo", verificador.PERGUNTA)
+
     def test_gta_6_na_tela_e_aprovado(self):
         self.assertTrue(self._conferir({"jogo": "GTA VI", "tem_jogo_na_tela": True, "e_gta6": True, "confianca": 0.9}))
 
@@ -76,6 +91,21 @@ class TestDecisao(AmbienteIsolado):
                 self.assertTrue(self._conferir(veredito))
                 self.assertFalse(self._conferir(veredito, (CINZA, CINZA, COLORIDO)), "a imagem sem cor ainda é recusada")
                 self.assertIn("fora do formato combinado", log.call_args.args[0])
+
+    def _conferir_rp(self, veredito):
+        with mock.patch.object(verificador, "extrair_quadros", return_value=[COLORIDO] * 3), \
+                mock.patch.object(verificador, "_perguntar_a_ia", return_value=veredito):
+            return verificador.confere_gta6("live.mp4", modo="rp")
+
+    def test_canal_rp_aceita_o_gta_v_dos_servidores_de_roleplay(self):
+        for jogo in ("Grand Theft Auto V", "GTA V RP", "FiveM", "Grand Theft Auto VI"):
+            with self.subTest(jogo=jogo):
+                self.assertTrue(self._conferir_rp({"jogo": jogo, "tem_jogo_na_tela": True, "e_gta6": False, "confianca": 0.95}))
+
+    def test_canal_rp_recusa_outro_jogo(self):
+        self.assertFalse(self._conferir_rp({"jogo": "Far Cry 6", "tem_jogo_na_tela": True, "e_gta6": False, "confianca": 0.95}))
+        self.assertTrue(self._conferir_rp({"jogo": "Far Cry 6", "tem_jogo_na_tela": True, "e_gta6": False, "confianca": 0.3}),
+                        "na dúvida, a palavra final é da Diretoria")
 
     def test_sem_ia_a_imagem_em_preto_e_branco_e_recusada(self):
         self.assertFalse(self._conferir(None, (CINZA, CINZA, COLORIDO)))
@@ -150,6 +180,58 @@ class TestPerguntaAIa(AmbienteIsolado):
         with mock.patch.object(verificador, "_chave_da_ia", return_value="chave-de-teste"), \
                 mock.patch.object(verificador.genai, "Client", return_value=self._cliente("não sei")):
             self.assertIsNone(verificador._perguntar_a_ia([COLORIDO]))
+
+
+class TestTelaParada(AmbienteIsolado):
+    """Revisão de 26/11: o Short do helicóptero do LipaoGamer passou uns 45 s na tela do mapa do jogo."""
+
+    def _conferir(self, resposta, quadros=(COLORIDO,) * 4):
+        with mock.patch.object(verificador, "extrair_quadros", return_value=list(quadros)) as extrair, \
+                mock.patch.object(verificador, "_perguntar_a_ia", return_value=resposta) as perguntar:
+            resultado = verificador.momento_em_tela_parada("live.mp4", 120.0, 42.0)
+        return resultado, extrair, perguntar
+
+    def test_trecho_quase_todo_mapa_ou_menu_e_recusado(self):
+        for paradas, esperado in ((4, True), (3, True), (2, False), (1, False), (0, False)):
+            with self.subTest(paradas=paradas):
+                self.assertEqual(self._conferir({"telas_paradas": paradas})[0], esperado)
+
+    def test_confere_quatro_imagens_do_trecho_com_a_pergunta_propria(self):
+        _, extrair, perguntar = self._conferir({"telas_paradas": 0})
+        extrair.assert_called_once_with("live.mp4", 120.0, 42.0, quantidade=4)
+        self.assertIs(perguntar.call_args.args[1], verificador.PERGUNTA_TELA_PARADA)
+
+    def test_celular_chat_e_camera_nao_contam_como_tela_parada(self):
+        self.assertIn("O celular do personagem, o chat e a câmera do streamer não contam", verificador.PERGUNTA_TELA_PARADA)
+        self.assertIn('{"telas_paradas": número}', verificador.PERGUNTA_TELA_PARADA)
+
+    def test_sem_ia_ou_com_resposta_estranha_o_trecho_segue(self):
+        for resposta in (None, {}, {"telas_paradas": "muitas"}, {"telas_paradas": None}, ["x"], "mapa", 3):
+            with self.subTest(resposta=resposta):
+                self.assertFalse(self._conferir(resposta)[0])
+
+    def test_resposta_dentro_de_uma_lista_vale_o_primeiro_objeto(self):
+        self.assertTrue(self._conferir([{"telas_paradas": 4}])[0])
+
+    def test_com_menos_quadros_a_proporcao_e_a_mesma(self):
+        self.assertTrue(self._conferir({"telas_paradas": 2}, quadros=(COLORIDO, COLORIDO))[0])
+        self.assertFalse(self._conferir({"telas_paradas": 1}, quadros=(COLORIDO, COLORIDO))[0])
+
+    def test_sem_quadros_nao_pergunta_nada(self):
+        resultado, _, perguntar = self._conferir({"telas_paradas": 4}, quadros=())
+        self.assertFalse(resultado)
+        perguntar.assert_not_called()
+
+    def test_a_pergunta_da_tela_parada_vai_para_o_modelo(self):
+        cliente = mock.Mock()
+        cliente.models.generate_content.return_value = mock.Mock(text='{"telas_paradas": 4}')
+        with mock.patch.object(verificador, "_chave_da_ia", return_value="chave-de-teste"), \
+                mock.patch.object(verificador.genai, "Client", return_value=cliente), \
+                mock.patch.object(verificador, "extrair_quadros", return_value=[COLORIDO] * 4), \
+                mock.patch.object(verificador, "log_terminal") as log:
+            self.assertTrue(verificador.momento_em_tela_parada("live.mp4", 0.0, 42.0))
+        self.assertEqual(cliente.models.generate_content.call_args.kwargs["contents"][-1], verificador.PERGUNTA_TELA_PARADA)
+        self.assertIn("4 de 4 imagens em mapa ou menu", log.call_args.args[0])
 
 
 class TestQuadros(AmbienteIsolado):

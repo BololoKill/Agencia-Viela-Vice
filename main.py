@@ -17,6 +17,7 @@ from src.pipeline.estado import ciclo_em_andamento
 from src.pipeline.worker import loop_vigia_continuo, limpar_video_bruto
 from src.pipeline.quality import executar_curadoria
 from src.youtube.cota import iniciar_monitor_cotas
+from src.youtube.crescimento import iniciar_monitor_crescimento
 
 CODIGO_JA_EM_EXECUCAO = 3
 
@@ -50,6 +51,7 @@ def main():
     if args.comando == "server":
         print(f"🎬 Iniciando o painel da Agência Viela Vice em http://localhost:{args.port}...")
         iniciar_monitor_cotas()
+        iniciar_monitor_crescimento()
         iniciar_servidor(host=args.host, port=args.port)
 
     elif args.comando == "worker":
@@ -63,6 +65,7 @@ def main():
         t_worker = threading.Thread(target=loop_vigia_continuo, daemon=True)
         t_worker.start()
         iniciar_monitor_cotas()
+        iniciar_monitor_crescimento()
         iniciar_servidor(host=args.host, port=args.port)
 
     elif args.comando == "curadoria":

@@ -51,6 +51,18 @@ class TestLogDeProducao(AmbienteIsolado):
         self.assertLessEqual(len(linhas), 40)
         self.assertIn("linha numero 199", linhas[-1])
 
+    def test_log_aberto_por_outro_programa_continua_limitado_e_sem_sobras(self):
+        """Regressão de 25/11: com o registro acompanhado ao vivo, a troca de arquivo era recusada pelo Windows,
+        sobravam arquivos provisórios e o registro passava do limite."""
+        utils.log_terminal("primeira linha")
+        with mock.patch.object(utils, "LIMITE_BYTES_LOG", 2000), mock.patch.object(utils, "MAX_LINHAS_LOG", 10), \
+                mock.patch.object(utils.os, "replace", side_effect=PermissionError("arquivo em uso")):
+            for i in range(200):
+                utils.log_terminal(f"linha numero {i} " + "x" * 40)
+        self.assertLess(self.log_file.stat().st_size, 2000 + 200)
+        self.assertIn("linha numero 199", utils.ler_ultimas_linhas(5)[-1])
+        self.assertEqual(list(self.log_file.parent.glob(f"{self.log_file.name}.*.tmp")), [])
+
     def test_mensagem_de_varias_linhas_vira_uma_so(self):
         utils.log_terminal("erro\nsegunda parte\r\nterceira")
         self.assertEqual(len(utils.ler_ultimas_linhas(10)), 1)

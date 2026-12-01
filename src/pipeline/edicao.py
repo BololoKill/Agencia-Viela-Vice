@@ -4,8 +4,8 @@ Regras de edição dos Shorts: ritmo, legendas, título-gancho e escolha dos mel
 import re
 import unicodedata
 from pathlib import Path
-from src.config import PALAVRAS_CHAVE_VIRAIS
-from src.utils import censor_text
+from src.config import MODOS, PALAVRAS_CHAVE_VIRAIS
+from src.utils import censor_text, e_palavrao
 
 PALAVRAS_FORTES = {
     "policia", "fuga", "tiro", "tiroteio", "treta", "corre", "correndo", "morreu", "matou", "preso", "presa",
@@ -13,19 +13,27 @@ PALAVRAS_FORTES = {
     "surtou", "mitou", "apagou", "insano", "absurdo", "inacreditavel", "gta", "vazou", "vazamento",
     "viatura", "faccao", "hospital", "admin", "batedor", "ironia",
 }
-HASHTAGS_ROTATIVAS = [
-    "#GTA6 #GTAVI #Shorts #VielaVice",
-    "#GTA6 #GTA6Brasil #Shorts #GamerBrasil",
-    "#GTAVI #GTA6Brasil #Shorts #Gameplay",
-    "#GTA6 #ViralGTA6 #Shorts #Narrado",
-]
-TITULO_COMPILACAO = "TOP {quantidade} momentos mais virais de GTA 6 da semana"
 FALA_MINIMA_DO_TRECHO = 0.4  # Trecho da compilação com menos de 40% de fala vira silêncio na tela
 FOLGA_FIM_DA_FRASE = 1.12  # O trecho pode crescer até 12% para não cortar a frase no meio
+# A legenda fica sobre o jogo, acima do título, do nome do canal e dos botões que o YouTube desenha por cima do Short
+MARGEM_INFERIOR_LEGENDA = 500
 ESTILO_ASS = (
-    "Style: Viela,Arial Black,68,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,"
-    "0,0,0,0,100,100,0,0,3,14,0,2,50,50,430,1"
+    "Style: Viela,Arial Black,72,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,"
+    f"0,0,0,0,100,100,0,0,3,14,0,2,90,90,{MARGEM_INFERIOR_LEGENDA},1"
 )
+# Abertura forte: os segundos mais intensos do Short aparecem logo no começo, cumprindo a promessa do título
+ABERTURA_FORTE_MINIMA_S = 1.6
+ABERTURA_FORTE_MAXIMA_S = 3.0
+ABERTURA_FORTE_DEPOIS_DE = 0.3  # Vem da parte final do conteúdo, para não repetir o que começa logo em seguida
+# Entradas do narrador no meio do Short
+DISTANCIA_ENTRE_ENTRADAS_S = 8.0
+PREFERENCIA_PELA_PAUSA_S = 1.5  # Uma pausa real da fala vale mais que o fim de frase colado na seguinte
+# Ritmo de imagem: o enquadramento muda a cada 2 ou 3 segundos
+BATIDA_MINIMA_S = 1.6
+BATIDA_IDEAL_S = 2.4
+BATIDA_MAXIMA_S = 3.2
+ZOOM_FECHADO = 1.12
+ZOOM_ENFASE = 1.2
 PAUSA_SEM_PISCAR_S = 0.35
 PROB_MINIMA_PORTUGUES = 0.7
 CONFIANCA_MINIMA_TRANSCRICAO = -1.0
@@ -48,8 +56,13 @@ def nome_falado(streamer: str) -> str:
     return re.sub(r"\s*\(.*?\)", "", str(streamer)).replace("_", " ").strip()
 
 
+def _palavra(bruto: str, inicio: float, fim: float) -> dict:
+    return {"inicio": float(inicio), "fim": float(fim), "texto": censor_text(bruto), "bruto": bruto,
+            "palavrao": e_palavrao(bruto)}
+
+
 def palavras_dos_segmentos(segmentos: list) -> list:
-    """Extrai cada palavra com seu tempo real, já censurada."""
+    """Extrai cada palavra com seu tempo real: o texto já censurado e o palavrão marcado para virar bipe."""
     palavras = []
     for seg in segmentos:
         brutas = seg.get("words")
@@ -61,10 +74,48 @@ def palavras_dos_segmentos(segmentos: list) -> list:
                 for i, termo in enumerate(termos)
             ]
         for item in brutas:
-            texto = censor_text(str(item.get("word", "")).strip())
-            if texto:
-                palavras.append({"inicio": float(item["start"]), "fim": float(item["end"]), "texto": texto})
+            bruto = str(item.get("word", "")).strip()
+            if bruto:
+                palavras.append(_palavra(bruto, item["start"], item["end"]))
     return palavras
+
+
+def _termos(texto: str) -> list:
+    """Palavras comparáveis: minúsculas e sem pontuação (os acentos ficam, para corrigir "musica" em "música")."""
+    return re.sub(r"[^\w\s]", " ", str(texto).lower()).split()
+
+
+def aplicar_correcoes(palavras: list, correcoes) -> list:
+    """
+    Troca o que a transcrição automática ouviu errado pela forma certa apontada pelo roteirista
+    ("joelheria" vira "joalheria", "de os hospitales" vira "dos hospitais"). A palavra nova ocupa o mesmo
+    tempo da antiga: a legenda muda e o corte do vídeo continua igual.
+    """
+    resultado = list(palavras)
+    for par in correcoes or ():
+        try:
+            errado, certo = (str(valor).strip() for valor in par)
+        except (TypeError, ValueError):
+            continue
+        alvo, novas = _termos(errado), certo.split()
+        if not alvo or not novas or len(alvo) > 4 or len(novas) > 5 or errado.lower() == certo.lower():
+            continue
+        i = 0
+        while i + len(alvo) <= len(resultado):
+            janela = resultado[i:i + len(alvo)]
+            if [t for p in janela for t in _termos(p.get("bruto", p["texto"]))] != alvo:
+                i += 1
+                continue
+            pontuacao = re.search(r"[.,!?…]+$", janela[-1].get("bruto", janela[-1]["texto"]))
+            trocas = list(novas)
+            if pontuacao and not re.search(r"[.,!?…]$", trocas[-1]):
+                trocas[-1] += pontuacao.group()
+            inicio, fim = janela[0]["inicio"], janela[-1]["fim"]
+            passo = (fim - inicio) / len(trocas)
+            resultado[i:i + len(alvo)] = [_palavra(texto, inicio + k * passo, inicio + (k + 1) * passo)
+                                          for k, texto in enumerate(trocas)]
+            i += len(trocas)
+    return resultado
 
 
 def _texto_legivel(texto: str) -> bool:
@@ -154,6 +205,18 @@ def remapear_tempo(tempo: float, trechos: list):
             return round(acumulado + tempo - ini, 3)
         acumulado += fim - ini
     return None
+
+
+def tempo_editado_aproximado(tempo: float, trechos: list) -> float:
+    """Como remapear_tempo, mas um instante dentro de uma pausa cortada vira o ponto da emenda."""
+    acumulado = 0.0
+    for ini, fim in trechos:
+        if tempo < ini:
+            return round(acumulado, 3)
+        if tempo <= fim:
+            return round(acumulado + tempo - ini, 3)
+        acumulado += fim - ini
+    return round(acumulado, 3)
 
 
 def agrupar_legendas(palavras: list, trechos: list, max_palavras: int = 3, limite: float = None) -> list:
@@ -258,23 +321,82 @@ def _titulo_curto(texto: str, limite: int = 6) -> str:
     return re.sub(r"[.,;:…]+$", "", " ".join(termos)).upper()
 
 
-def quebrar_linhas(texto: str, max_chars: int = 18, max_linhas: int = 2) -> list:
-    """Distribui o título em até duas linhas legíveis no celular."""
+def _encurtar(termo: str, limite: float, medir) -> str:
+    while len(termo) > 1 and medir(termo) > limite:
+        termo = termo[:-1]
+    return termo
+
+
+def _quebra_gulosa(termos: list, limite: float, max_linhas: int, medir) -> list:
     linhas = []
     atual = ""
-    for termo in texto.split():
+    for termo in termos:
         candidata = f"{atual} {termo}".strip()
-        if len(candidata) <= max_chars:
+        if medir(candidata) <= limite:
             atual = candidata
             continue
         if atual:
             linhas.append(atual)
-        atual = termo[:max_chars]
+        atual = _encurtar(termo, limite, medir)
         if len(linhas) == max_linhas:
             return linhas
     if atual and len(linhas) < max_linhas:
         linhas.append(atual)
     return linhas
+
+
+def _palavra_que_pede_continuacao(termo: str) -> bool:
+    return re.sub(r"[^\w]", "", termo.lower()) in PALAVRAS_SOLTAS
+
+
+def quebrar_linhas(texto: str, max_chars: float = 18, max_linhas: int = 2, medir=len) -> list:
+    """
+    Distribui o texto em até max_linhas linhas equilibradas, legíveis no celular: nenhuma linha fica com
+    uma palavra sozinha e nenhuma termina em palavra que pede continuação ("FUGA IMPOSSÍVEL NO / GTA!"
+    vira "FUGA IMPOSSÍVEL / NO GTA!"). "medir" diz o tamanho de uma linha, em letras ou em pixels.
+    A divisão é calculada linha a linha (programação dinâmica): testar todas as combinações travava a montagem
+    com uma fala longa (34 palavras em 10 linhas são 38 milhões de combinações; revisão de 26/11).
+    """
+    termos = texto.split()
+    gulosas = _quebra_gulosa(termos, max_chars, max_linhas, medir)
+    if len(gulosas) < 2 or " ".join(gulosas) != " ".join(termos):
+        return gulosas
+    linhas_total, palavras = len(gulosas), len(termos)
+    medidas = {}
+
+    def largura(inicio, fim):
+        if (inicio, fim) not in medidas:
+            medidas[(inicio, fim)] = medir(" ".join(termos[inicio:fim]))
+        return medidas[(inicio, fim)]
+
+    # melhor[k][j][s]: (linha mais larga, soma dos quadrados, corte) para pôr as j primeiras palavras em k linhas,
+    # com s linhas terminando em palavra que pede continuação. No fim vale a menor linha mais larga, que fica 30% maior
+    # para cada uma dessas linhas: elas só aparecem quando não há outro jeito equilibrado.
+    melhor = [[{} for _ in range(palavras + 1)] for _ in range(linhas_total + 1)]
+    melhor[0][0][0] = (0.0, 0.0, 0)
+    for k in range(1, linhas_total + 1):
+        for j in range(k, palavras - (linhas_total - k) + 1):
+            solta = 1 if k < linhas_total and _palavra_que_pede_continuacao(termos[j - 1]) else 0
+            for i in range(k - 1, j):
+                medida = largura(i, j) if melhor[k - 1][i] else None
+                if medida is None or medida > max_chars:
+                    continue
+                for s, (maior, quadrados, _) in melhor[k - 1][i].items():
+                    nota = (max(maior, medida), quadrados + medida * medida, i)
+                    atual = melhor[k][j].get(s + solta)
+                    if atual is None or nota[:2] < atual[:2]:
+                        melhor[k][j][s + solta] = nota
+    finais = melhor[linhas_total][palavras]
+    if not finais:
+        return gulosas
+    soltas = min(finais, key=lambda s: (finais[s][0] * (1 + 0.3 * s), finais[s][1]))
+    linhas, fim = [], palavras
+    for k in range(linhas_total, 0, -1):
+        inicio = melhor[k][fim][soltas][2]
+        linhas.append(" ".join(termos[inicio:fim]))
+        soltas -= 1 if k < linhas_total and _palavra_que_pede_continuacao(termos[fim - 1]) else 0
+        fim = inicio
+    return linhas[::-1]
 
 
 def _nota_corte(segmentos: list) -> float:
@@ -346,6 +468,121 @@ def trechos_sem_bloqueios(inicio: float, duracao: float, bloqueios=(), minimo: f
     return [(a, b) for a, b in _subtrair_bloqueios([(inicio, inicio + duracao)], bloqueios) if b - a >= minimo]
 
 
+def momento_da_abertura(segmentos: list, palavras: list, trechos: list, instante: float = None, bloqueios=()):
+    """
+    Os segundos mais fortes do Short, mostrados logo no começo para o título se cumprir na hora.
+    Vêm da parte final do que o vídeo mostra (o público reencontra o momento depois, com a história inteira):
+    o que o roteirista apontou ou, sem isso, a fala mais intensa. Devolve (início, fim) na live, ou None.
+    """
+    if not trechos or not segmentos:
+        return None
+    total = duracao_trechos(trechos)
+    fim_do_video = trechos[-1][1]
+
+    def janela(seg):
+        dentro = [p for p in palavras if seg["start"] - 0.05 <= p["inicio"] < seg["end"] + 0.05]
+        if not dentro:
+            return None
+        inicio = max(0.0, dentro[0]["inicio"] - 0.15)
+        if inicio >= fim_do_video or tempo_editado_aproximado(inicio, trechos) < max(6.0, total * ABERTURA_FORTE_DEPOIS_DE):
+            return None
+        fins = [p["fim"] + 0.1 for p in dentro if p["fim"] + 0.1 - inicio <= ABERTURA_FORTE_MAXIMA_S]
+        fim = max(fins) if fins else inicio + ABERTURA_FORTE_MAXIMA_S
+        fim = min(max(fim, inicio + ABERTURA_FORTE_MINIMA_S), inicio + ABERTURA_FORTE_MAXIMA_S)
+        if any(inicio < b_fim and fim > b_ini for b_ini, b_fim in bloqueios):
+            return None
+        return round(inicio, 3), round(fim, 3)
+
+    candidatos = []
+    if instante is not None:
+        def distancia(seg):
+            return 0.0 if seg["start"] <= instante <= seg["end"] else min(abs(seg["start"] - instante), abs(seg["end"] - instante))
+        candidatos = [seg for seg in sorted(segmentos, key=distancia)[:2] if distancia(seg) <= 3.0]
+    candidatos += sorted(segmentos, key=lambda seg: _nota_corte([seg]), reverse=True)
+    for seg in candidatos:
+        escolhida = janela(seg)
+        if escolhida:
+            return escolhida
+    return None
+
+
+def pontos_de_pausa(instantes, trechos: list, segmentos: list, fps: int, inicio_minimo: float = 6.0,
+                    fim_minimo: float = 5.0) -> list:
+    """
+    Onde o narrador entra no meio do Short: sempre num respiro da fala (o fim de uma frase ou uma pausa cortada),
+    o mais perto possível do instante pedido pelo roteirista, longe do começo, do fim e da outra entrada.
+    "instantes" vem no tempo da live. Devolve (quadro na linha editada, índice do pedido), em ordem.
+    """
+    total = duracao_trechos(trechos)
+    pausas, acumulado = set(), 0.0
+    for ini, fim in trechos[:-1]:
+        acumulado += fim - ini
+        pausas.add(int(round(acumulado * fps)))
+    candidatos = set(pausas)
+    for seg in segmentos:
+        tempo = remapear_tempo(seg["end"], trechos)
+        if tempo is not None:
+            candidatos.add(int(round(tempo * fps)))
+    validos = sorted(q for q in candidatos if inicio_minimo * fps <= q <= (total - fim_minimo) * fps)
+    escolhidos = []
+    for indice, instante in sorted(enumerate(instantes), key=lambda par: par[1]):
+        alvo = tempo_editado_aproximado(instante, trechos) * fps
+        livres = [q for q in validos if all(abs(q - e) >= DISTANCIA_ENTRE_ENTRADAS_S * fps for e, _ in escolhidos)]
+        if livres:
+            melhor = min(livres, key=lambda q: abs(q - alvo) - (PREFERENCIA_PELA_PAUSA_S * fps if q in pausas else 0))
+            escolhidos.append((melhor, indice))
+    return sorted(escolhidos)
+
+
+def _grupo_forte(grupo: dict) -> bool:
+    return any(_e_palavra_forte(p["texto"]) or p["texto"].endswith("!") for p in grupo["palavras"])
+
+
+def batidas_de_zoom(grupos: list, emendas, total: int, fps: int) -> list:
+    """
+    Ritmo de imagem de editor profissional: o enquadramento alterna entre aberto e fechado a cada 2 ou 3 segundos,
+    de preferência numa emenda ou no começo de uma frase, e fecha mais quando vem palavra forte.
+    "grupos" são as legendas e "emendas" os quadros dos cortes, na linha editada. Devolve (início, fim, zoom) em quadros.
+    """
+    emendas = set(emendas)
+    fronteiras = sorted({*emendas, *(int(round(g["inicio"] * fps)) for g in grupos)})
+    limites, inicio = [], 0
+    while inicio < total:
+        perto = [f for f in fronteiras if BATIDA_MINIMA_S * fps <= f - inicio <= BATIDA_MAXIMA_S * fps]
+        if perto:
+            fim = min(perto, key=lambda f: abs(f - inicio - BATIDA_IDEAL_S * fps) - (0.6 * fps if f in emendas else 0))
+        else:
+            fim = inicio + int(round(BATIDA_IDEAL_S * fps))
+        if total - fim < BATIDA_MINIMA_S * fps:
+            fim = total
+        limites.append((inicio, min(fim, total)))
+        inicio = fim
+    batidas, anterior = [], None
+    for numero, (ini, fim) in enumerate(limites):
+        if any(_grupo_forte(g) for g in grupos if ini <= g["inicio"] * fps < fim):
+            zoom = ZOOM_ENFASE
+        else:
+            zoom = ZOOM_FECHADO if numero % 2 else 1.0
+        if zoom == anterior:
+            zoom = 1.0 if anterior != 1.0 else ZOOM_FECHADO
+        batidas.append((ini, fim, zoom))
+        anterior = zoom
+    return batidas
+
+
+def destaque_do_trecho(falas: list, inicio: float, fim: float, duracao: float = 2.2):
+    """
+    Os ~2 segundos mais fortes de um trecho do Top, para a montagem que abre o vídeo longo. Fica dentro do trecho
+    (o público vê o momento de novo, inteiro, no capítulo) e longe do começo dele. Devolve (início, fim) ou None.
+    """
+    candidatos = [s for s in falas if inicio + 10.0 <= s["start"] and s["start"] + duracao <= fim - 1.0]
+    if not candidatos:
+        return None
+    melhor = max(candidatos, key=lambda s: (_nota_corte([s]), s["start"]))
+    comeco = max(inicio, melhor["start"] - 0.2)
+    return round(comeco, 3), round(comeco + duracao, 3)
+
+
 def _rotulo_do_capitulo(texto: str, palavras: int = 7) -> str:
     return re.sub(r"[.,;:!?…]+$", "", " ".join(str(texto).split()[:palavras]))
 
@@ -363,30 +600,30 @@ def _lista_de_capitulos(capitulos) -> str:
 
 
 def montar_publicacao(gancho: str, streamer: str, semente: int = 0, titulo_roteiro: str = None, resumo: str = None,
-                      url: str = None) -> dict:
+                      url: str = None, modo: str = "historia") -> dict:
     """Prepara título e descrição com crédito e link do vídeo original e hashtags variadas."""
     nome = nome_falado(streamer)
     sufixo = " #Shorts"
     titulo = f"{(titulo_roteiro or gancho)[:98 - len(sufixo)].strip()}{sufixo}"
-    hashtags = HASHTAGS_ROTATIVAS[semente % len(HASHTAGS_ROTATIVAS)]
+    perfil = MODOS.get(modo, MODOS["historia"])
+    hashtags = perfil["hashtags_shorts"][semente % len(perfil["hashtags_shorts"])]
     credito = f"Créditos: vídeo de {nome}" + (f" — {url}" if url else "")
-    descricao = (
-        f"{resumo or gancho}\n\n{credito}\n\n"
-        f"Inscreva-se no canal Viela Vice para os melhores momentos de GTA 6!\n\n{hashtags}"
-    )
+    descricao = f"{resumo or gancho}\n\n{credito}\n\n{perfil['convite']}\n\n{hashtags}"
     return {"titulo": titulo, "descricao": descricao}
 
 
-def montar_publicacao_compilacao(fontes: list, titulo_roteiro: str = None, resumo: str = None, capitulos=()) -> dict:
+def montar_publicacao_compilacao(fontes: list, titulo_roteiro: str = None, resumo: str = None, capitulos=(),
+                                 modo: str = "historia") -> dict:
     """
     Título e descrição do Top da semana: resumo narrado, capítulos com horário e o crédito,
     com link, de cada vídeo original usado. "fontes" traz {"streamer", "url"} na ordem do vídeo.
     """
-    titulo = (titulo_roteiro or TITULO_COMPILACAO.format(quantidade=len(fontes)))[:98]
+    perfil = MODOS.get(modo, MODOS["historia"])
+    titulo = (titulo_roteiro or perfil["titulo_top"].format(quantidade=len(fontes)))[:98]
     lista = _lista_de_capitulos(capitulos)
     creditos = "\n".join(f"{i}. {nome_falado(f['streamer'])} — {f['url']}" for i, f in enumerate(fontes, 1))
     descricao = (
         f"{resumo or titulo}\n\n" + (f"{lista}\n\n" if lista else "") + f"Créditos dos vídeos originais:\n{creditos}\n\n"
-        f"Inscreva-se no canal Viela Vice para os melhores momentos de GTA 6!\n\n#GTA6 #GTAVI #VielaVice #Gameplay"
+        f"{perfil['convite']}\n\n{perfil['hashtags_longo']}"
     )
     return {"titulo": titulo, "descricao": descricao}

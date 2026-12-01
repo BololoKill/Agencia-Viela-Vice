@@ -66,9 +66,17 @@ controle_producao.json
 cotas_youtube.json
 trechos_sem_fala.json
 pausa_youtube.json
+reserva_virais.json
+candidatos_virais.json
+reserva/
 .ciclo_producao.lock
 *.tmp
-10240]
+# Fila do YouTube, decisões da Diretoria e textos dos vídeos: dados do dia a dia, ficam só no computador
+agendados.json
+descartados.json
+metadados_cortes.json
+ranking_curadoria.json
+crescimento_canais.json
 .DS_Store
 Thumbs.db
 desktop.ini

@@ -1,5 +1,5 @@
 """
-SPEC-004: o padrão dark de publicação (1 vídeo longo e 2 Shorts por canal) não pode falhar e só reinicia às 05:00.
+SPEC-004: o padrão dark de publicação (1 vídeo longo e 5 Shorts por canal) não pode falhar e só reinicia às 05:00.
 """
 import itertools
 import json
@@ -22,12 +22,13 @@ AS_5 = datetime(2026, 11, 18, 5, 0)
 
 class TestCicloDaCota(AmbienteIsolado):
 
-    def test_padrao_dark_e_um_longo_e_dois_shorts_por_canal(self):
-        self.assertEqual(COTA_POR_TIPO, {"longo": 1, "short": 2})
-        self.assertEqual(COTA, 3)
+    def test_padrao_dark_e_um_longo_e_cinco_shorts_por_canal(self):
+        """Pedido do dono (01/12): 6 vídeos por canal por dia; antes eram 3, a metade do que cabe."""
+        self.assertEqual(COTA_POR_TIPO, {"longo": 1, "short": 5})
+        self.assertEqual(COTA, 6)
         resumo = cota.resumo()["1"]
-        self.assertEqual(resumo["limite"], 3)
-        self.assertEqual(resumo["por_tipo"], {"longo": {"usados": 0, "limite": 1}, "short": {"usados": 0, "limite": 2}})
+        self.assertEqual(resumo["limite"], 6)
+        self.assertEqual(resumo["por_tipo"], {"longo": {"usados": 0, "limite": 1}, "short": {"usados": 0, "limite": 5}})
 
     def test_cada_tipo_tem_um_horario_para_cada_envio(self):
         for tipo, limite in COTA_POR_TIPO.items():
@@ -35,14 +36,15 @@ class TestCicloDaCota(AmbienteIsolado):
         self.assertEqual(len(DEFAULT_HORARIOS), COTA)
         self.assertEqual(DEFAULT_HORARIOS, sorted(DEFAULT_HORARIOS))
 
-    def test_agencia_publica_num_canal_so(self):
-        self.assertEqual(list(CANAIS_VIELA_VICE), ["1"])
-        self.assertEqual(list(cota.resumo()), ["1"])
+    def test_agencia_publica_no_canal_principal_e_no_rp(self):
+        """Pedido de 25/11: o canal Viela Vice RP volta, com o formato próprio do GTA RP."""
+        self.assertEqual(list(CANAIS_VIELA_VICE), ["1", "2"])
+        self.assertEqual([c["modo"] for c in CANAIS_VIELA_VICE.values()], ["historia", "rp"])
+        self.assertEqual(list(cota.resumo()), ["1", "2"])
 
-    def test_estoque_guarda_tres_dias_de_publicacao_do_canal(self):
-        canais = len(CANAIS_VIELA_VICE)
-        self.assertEqual(VIDEO_SPECS["limite_shorts"], 3 * canais * COTA_POR_TIPO["short"])
-        self.assertEqual(VIDEO_SPECS["limite_longos"], 3 * canais * COTA_POR_TIPO["longo"])
+    def test_estoque_guarda_dois_dias_de_publicacao_de_cada_canal(self):
+        self.assertEqual(VIDEO_SPECS["limite_shorts"], 2 * COTA_POR_TIPO["short"])
+        self.assertEqual(VIDEO_SPECS["limite_longos"], 2 * COTA_POR_TIPO["longo"])
         self.assertEqual(VIDEO_SPECS["limite_estoque_max"], VIDEO_SPECS["limite_shorts"] + VIDEO_SPECS["limite_longos"])
 
     def test_ciclo_vira_somente_as_cinco_da_manha(self):
@@ -133,10 +135,20 @@ class TestRegraNoEnvio(AmbienteIsolado):
         self.assertTrue(self.video.exists())
 
     def test_canal_parado_nao_recebe_video(self):
-        """Os canais 2 a 7 estão parados: um pedido para eles vai para o canal principal."""
+        """Os canais 3 a 7 estão parados: um pedido para eles vai para o canal principal."""
         with mock.patch.object(web, "enviar_video_agendado", return_value=(True, "ok", "yt9")) as enviar:
-            self.assertEqual(self._aprovar(canal="2").status_code, 200)
+            self.assertEqual(self._aprovar(canal="3").status_code, 200)
         self.assertEqual(enviar.call_args.kwargs["canal_id"], "1")
+
+    def test_video_vai_para_o_canal_para_o_qual_foi_feito(self):
+        """Um vídeo de RP no canal de GTA 6 tiraria o canal do nicho: o pedido de outro canal é ignorado."""
+        (self.raiz / "metadados_cortes.json").write_text(
+            json.dumps({self.video.name: {"canal": "2", "formato": "dark", "titulo": "A FUGA #Shorts"}}), encoding="utf-8")
+        with mock.patch.object(web, "enviar_video_agendado", return_value=(True, "ok", "yt9")) as enviar:
+            self.assertEqual(self._aprovar(canal="1").status_code, 200)
+        self.assertEqual(enviar.call_args.kwargs["canal_id"], "2")
+        self.assertIn(enviar.call_args.kwargs["hora_agenda"], CANAIS_VIELA_VICE["2"]["horarios_por_tipo"]["short"],
+                      "o canal RP tem a grade dele")
 
     def test_sem_confirmacao_do_youtube_o_envio_e_cancelado(self):
         self.consultar_youtube.side_effect = ConnectionError("sem internet")
@@ -150,7 +162,8 @@ class TestRegraNoEnvio(AmbienteIsolado):
     def test_envio_conta_na_hora_mesmo_se_o_youtube_atrasar(self):
         ids = (f"yt{i}" for i in itertools.count())
         with mock.patch.object(web, "enviar_video_agendado", side_effect=lambda **_: (True, "ok", next(ids))) as enviar:
-            for nome in ("short-0.mp4", "short-1.mp4", "longo-0-parte1.mp4"):
+            nomes = [f"short-{i}.mp4" for i in range(COTA_POR_TIPO["short"])] + ["longo-0-parte1.mp4"]
+            for nome in nomes:
                 self.assertEqual(self._aprovar(self._criar_video(nome).name).status_code, 200)
             self.assertEqual(self._aprovar().status_code, 409)
         self.assertEqual(enviar.call_count, COTA)
@@ -166,15 +179,16 @@ class TestRegraNoEnvio(AmbienteIsolado):
         enviar.assert_not_called()
         self.assertEqual(cota.resumo()["1"]["por_tipo"]["longo"]["usados"], 1)
 
-    def test_terceiro_short_do_dia_espera_o_proximo_ciclo(self):
-        nomes = [self._criar_video(f"short-extra-{i}.mp4").name for i in range(3)]
+    def test_sexto_short_do_dia_espera_o_proximo_ciclo(self):
+        limite = COTA_POR_TIPO["short"]
+        nomes = [self._criar_video(f"short-extra-{i}.mp4").name for i in range(limite + 1)]
         ids = (f"yt{i}" for i in itertools.count())
         with mock.patch.object(web, "enviar_video_agendado", side_effect=lambda **_: (True, "ok", next(ids))):
-            for nome in nomes[:2]:
+            for nome in nomes[:limite]:
                 self.assertEqual(self._aprovar(nome).status_code, 200)
-            resposta = self._aprovar(nomes[2])
+            resposta = self._aprovar(nomes[limite])
         self.assertEqual(resposta.status_code, 409)
-        self.assertIn("2/2 Shorts", resposta.get_json()["error"])
+        self.assertIn(f"{limite}/{limite} Shorts", resposta.get_json()["error"])
         self.assertIn("05:00", resposta.get_json()["error"])
 
     def test_cada_tipo_e_publicado_no_seu_horario(self):
@@ -275,8 +289,11 @@ class TestPainelDeEstrelas(AmbienteIsolado):
         dados = self.client.get("/api/data").get_json()
         self.assertEqual(dados["cotas"]["1"]["usados"], 2)
         self.assertEqual((dados["envios_hoje"], dados["limite_envios"]), (2, COTA * len(CANAIS_VIELA_VICE)))
-        self.assertEqual(dados["limite_envios"], 3)
-        self.assertEqual(dados["canais"], [{"id": "1", "nome": "1. Viela Vice (Principal - GTA 6)"}])
+        self.assertEqual(dados["limite_envios"], 12)
+        self.assertEqual(dados["canais"], [{"id": "1", "nome": "1. Viela Vice (Principal - GTA 6)", "modo": "historia"},
+                                           {"id": "2", "nome": "2. Viela Vice RP (Policia e Fugas)", "modo": "rp"}])
+        self.assertEqual(dados["horarios_por_canal"]["2"],
+                         {"short": ["10:00", "13:00", "16:00", "20:00", "22:00"], "longo": ["18:00"]})
         self.assertEqual(dados["cota_por_tipo"], COTA_POR_TIPO)
         self.assertEqual(dados["limite_estoque"], VIDEO_SPECS["limite_estoque_max"])
 

@@ -11,7 +11,7 @@ from unittest import mock
 import src.utils as utils
 import src.web.app as web
 from src.pipeline import estado, renderer, roteiro, searcher, verificador, worker
-from src.youtube import cota
+from src.youtube import cota, crescimento
 
 
 class AmbienteIsolado(unittest.TestCase):
@@ -43,17 +43,24 @@ class AmbienteIsolado(unittest.TestCase):
             (worker, "DESCARTADOS_FILE", self.raiz / "descartados.json"),
             (worker, "AGENDADOS_FILE", self.agendados_file),
             (worker, "TRECHOS_SEM_FALA_FILE", self.raiz / "trechos_sem_fala.json"),
+            (worker, "RESERVA_DIR", self.raiz / "reserva"),
+            (worker, "RESERVA_FILE", self.raiz / "reserva_virais.json"),
             (web, "METADADOS_FILE", self.raiz / "metadados_cortes.json"),
             (cota, "COTAS_FILE", self.raiz / "cotas_youtube.json"),
             (renderer, "VIDEO_BRUTO_DIR", self.bruto_dir),
             (searcher, "HISTORICO_FILE", self.historico_file),
             (searcher, "PAUSA_YOUTUBE_FILE", self.raiz / "pausa_youtube.json"),
+            (searcher, "CANDIDATOS_FILE", self.raiz / "candidatos_virais.json"),
             (web, "EXPORT_DIR", self.export_dir),
             (web, "VIDEO_BRUTO_DIR", self.bruto_dir),
             (web, "AGENDADOS_FILE", self.agendados_file),
             (web, "DESCARTADOS_FILE", self.raiz / "descartados.json"),
             (web, "HISTORICO_FILE", self.historico_file),
             (web, "AFILIADOS_FILE", self.raiz / "afiliados.json"),
+            (crescimento, "CRESCIMENTO_FILE", self.raiz / "crescimento_canais.json"),
+            (crescimento, "AGENDADOS_FILE", self.agendados_file),
+            (crescimento, "METADADOS_FILE", self.raiz / "metadados_cortes.json"),
+            (crescimento, "COTAS_FILE", self.raiz / "cotas_youtube.json"),
         ]
         for modulo, nome, valor in alvos:
             patcher = mock.patch.object(modulo, nome, valor)
@@ -62,6 +69,9 @@ class AmbienteIsolado(unittest.TestCase):
 
         # Os números do canal no painel nunca vêm do YouTube de verdade nos testes.
         patcher = mock.patch.object(web, "estatisticas_do_canal", return_value={})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(web, "estatisticas_dos_canais", return_value={})
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -76,7 +86,8 @@ class AmbienteIsolado(unittest.TestCase):
         # A pausa do YouTube e as pausas das IAs não passam de um teste para o outro.
         for dicionario, valores in ((searcher._fontes, {"youtube_pausado_ate": 0.0}),
                                     (verificador._ia, {"pausada_ate": 0.0}),
-                                    (roteiro._ia, {"pausada_ate": 0.0})):
+                                    (roteiro._ia, {"pausada_ate": 0.0}),
+                                    (worker._ciclo_ocioso, {"sim": False})):
             patcher = mock.patch.dict(dicionario, valores, clear=True)
             patcher.start()
             self.addCleanup(patcher.stop)

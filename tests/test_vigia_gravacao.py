@@ -160,6 +160,14 @@ class TestParteCortada(AmbienteIsolado):
         self.assertEqual(self._baixar(0, 360.0, 360.0).name, "live_bruta.mp4")
         self.assertEqual(self.descidas, ["imagem", "imagem", "som"])
 
+    def test_parte_que_comeca_antes_do_instante_pedido_e_recusada(self):
+        """Regressão de 26/11: som com 368 s num trecho de 360 s começava 8 s antes da imagem (voz fora da boca)."""
+        with self.assertRaises(downloader.DownloadIncompleto) as erro:
+            self._baixar(360.0, 368.1)
+        self.assertIn("antes do instante pedido", str(erro.exception))
+        self.assertEqual(self.descidas, ["imagem", "som"], "baixar de novo traria a mesma sobra")
+        self.assertTrue(estado.classificar_erro(erro.exception)["transitorio"])
+
     def test_parte_cortada_duas_vezes_fica_para_o_proximo_ciclo(self):
         with self.assertRaises(downloader.DownloadIncompleto) as erro:
             self._baixar(360.0, 92.0, 92.0)
@@ -340,6 +348,99 @@ class TestConexaoQueCaiNoMeio(unittest.TestCase):
 
     def test_com_reconexao_o_som_chega_inteiro(self):
         self.assertAlmostEqual(self._baixar("inteiro.webm", downloader.RECONEXAO_FFMPEG), 20.0, delta=0.5)
+
+
+def _servidor_com_faixas(conteudo: bytes, tipo: str):
+    """Servidor local que atende pedidos de faixa (Range), como o YouTube atende o yt-dlp e o FFmpeg."""
+    total = len(conteudo)
+
+    class Resposta(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args):
+            pass
+
+        def _faixa(self):
+            faixa = self.headers.get("Range", "")
+            if faixa.startswith("bytes="):
+                inicio, _, fim = faixa[6:].partition("-")
+                return int(inicio or 0), (int(fim) + 1 if fim else total)
+            return 0, total
+
+        def _cabecalho(self, inicio, fim):
+            self.send_response(206 if self.headers.get("Range") else 200)
+            self.send_header("Content-Type", tipo)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(fim - inicio))
+            if self.headers.get("Range"):
+                self.send_header("Content-Range", f"bytes {inicio}-{fim - 1}/{total}")
+            self.end_headers()
+
+        def do_HEAD(self):
+            self._cabecalho(*self._faixa())
+
+        def do_GET(self):
+            inicio, fim = self._faixa()
+            self._cabecalho(inicio, fim)
+            try:
+                self.wfile.write(conteudo[inicio:fim])
+            except OSError:
+                pass
+
+    class Servidor(http.server.ThreadingHTTPServer):
+        daemon_threads = True
+
+        def handle_error(self, *_args):
+            pass  # O FFmpeg fecha conexões no meio quando já tem o que precisa: não é erro do teste
+
+    servidor = Servidor(("127.0.0.1", 0), Resposta)
+    threading.Thread(target=servidor.serve_forever, daemon=True).start()
+    return servidor
+
+
+@unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg não está disponível")
+class TestCorteExatoDoSom(unittest.TestCase):
+    """
+    Regressão de 26/11 (Top 4 do canal RP): a voz saía de 3 a 8 s depois da boca do streamer em todos os vídeos.
+    Copiado sem recodificar, o som do trecho começava no ponto de acesso anterior do arquivo do YouTube, e não no
+    instante pedido. Com o yt-dlp de verdade, num servidor local: um bip em 15,0 s e o trecho pedido a partir de 13,0 s.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.pasta = Path(tempfile.mkdtemp(prefix="viela corte exato "))
+        som = cls.pasta / "som.webm"
+        subprocess.run(["ffmpeg", "-y", "-f", "lavfi", "-i",
+                        "aevalsrc='if(between(t,15,15.1),0.8*sin(2*PI*1000*t),0)':s=48000:d=30",
+                        "-c:a", "libopus", "-b:a", "128k", str(som)], check=True, capture_output=True)
+        cls.servidor = _servidor_com_faixas(som.read_bytes(), "audio/webm")
+        cls.url = f"http://127.0.0.1:{cls.servidor.server_address[1]}/som.webm"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.servidor.shutdown()
+        cls.servidor.server_close()
+        shutil.rmtree(cls.pasta, ignore_errors=True)
+
+    def _instante_do_bip(self, arquivo: Path) -> float:
+        pcm = subprocess.run(["ffmpeg", "-v", "error", "-i", str(arquivo), "-ac", "1", "-ar", "48000", "-f", "s16le", "-"],
+                             capture_output=True).stdout
+        amostras = [i for i in range(0, len(pcm) - 1, 2) if abs(int.from_bytes(pcm[i:i + 2], "little", signed=True)) > 8000]
+        return amostras[0] / 2 / 48000
+
+    def _descer(self, rotulo: str) -> Path:
+        destino = Path(tempfile.mkdtemp(prefix="descida ", dir=self.pasta))
+        return downloader._descer(self.url, destino, rotulo, downloader.FORMATO_SOM_TRECHO, 13.0, 6.0)
+
+    def test_som_do_trecho_comeca_no_instante_pedido(self):
+        baixado = self._descer("som")
+        self.assertAlmostEqual(self._instante_do_bip(baixado), 2.0, delta=0.05)
+        self.assertAlmostEqual(downloader._duracoes(baixado)["audio"], 6.0, delta=0.1)
+
+    def test_copiado_sem_recodificar_o_som_viria_atrasado(self):
+        """Confere que o arquivo de teste reproduz o defeito: sem isto o teste de cima não provaria nada."""
+        baixado = self._descer("imagem")  # A imagem é copiada sem recodificar, como o som era antes
+        self.assertGreater(self._instante_do_bip(baixado), 2.5)
 
 
 class TestEncerrarSoAGravacaoCerta(unittest.TestCase):

@@ -23,8 +23,15 @@ FOLGA_TEMPO_TOTAL = 2.5  # Internet lenta baixa mais devagar que a duração do 
 FOLGA_EXTRA_S = 300
 TENTATIVAS_TRECHO = 2
 COBERTURA_MINIMA = 0.97  # A imagem e o som precisam cobrir o trecho inteiro (sobra só o arredondamento do fim)
-FORMATO_IMAGEM_TRECHO = "bestvideo[height<=720]/best[height<=720]/best"
+# Regressão de 26/11 (Top 4 do canal RP): a voz saía de 3 a 8 s depois da boca do streamer em todos os vídeos.
+# Copiado sem recodificar, o trecho começa no ponto de acesso anterior do arquivo do YouTube, e não no instante
+# pedido: no som (WebM) isso trazia segundos a mais no começo. O som agora é recodificado no corte (é rápido, só
+# áudio) e começa no instante exato; a imagem vem de preferência em MP4, que guarda o ponto certo do corte (em WebM
+# ela também começaria antes).
+FORMATO_IMAGEM_TRECHO = "bestvideo[height<=720][ext=mp4]/bestvideo[height<=720]/best[height<=720]/best"
 FORMATO_SOM_TRECHO = "bestaudio/best"
+QUALIDADE_SOM_TRECHO = ["-b:a", "192k"]
+SOBRA_MAXIMA_S = 0.25  # Parte mais longa que o trecho pedido começou antes dele: som e imagem não sairiam juntos
 # Quando o YouTube encerra a conexão antes do fim, o FFmpeg pede o resto a partir do ponto onde parou,
 # em vez de entregar a parte cortada como se o vídeo tivesse acabado ali.
 RECONEXAO_FFMPEG = ["-reconnect", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "30"]
@@ -181,6 +188,11 @@ def _baixar_parte(url: str, destino_dir: Path, rotulo: str, formato: str, inicio
             log_terminal(f"[AVISO] {nome} do trecho parou no meio do download (o FFmpeg caiu): baixando de novo.")
             continue
         medida = _duracoes(parte).get(faixa, 0.0)
+        if medida > duracao + SOBRA_MAXIMA_S:
+            # Baixar de novo traria a mesma sobra: o vídeo fica para depois em vez de sair com a voz fora da boca
+            parte.unlink(missing_ok=True)
+            raise DownloadIncompleto(f"{nome} do trecho veio com {medida - duracao:.1f} s antes do instante pedido "
+                                     "e não sairia junto com o resto; o vídeo fica para o próximo ciclo.")
         if medida >= duracao * COBERTURA_MINIMA:
             return parte
         parte.unlink(missing_ok=True)
@@ -197,6 +209,10 @@ def _descer(url: str, destino_dir: Path, rotulo: str, formato: str, inicio: floa
         "download_ranges": download_range_func(None, [(inicio, inicio + duracao)]),
         "external_downloader_args": {"ffmpeg_i": list(RECONEXAO_FFMPEG)},
     }
+    if rotulo == "som":
+        # Corte exato: sem isto o som começa segundos antes da imagem (veja FORMATO_IMAGEM_TRECHO)
+        opcoes["force_keyframes_at_cuts"] = True
+        opcoes["external_downloader_args"]["ffmpeg_o"] = list(QUALIDADE_SOM_TRECHO)
     vigia = _Vigia(destino_dir, duracao * FOLGA_TEMPO_TOTAL * 2 + FOLGA_EXTRA_S)
     vigia.start()
     try:

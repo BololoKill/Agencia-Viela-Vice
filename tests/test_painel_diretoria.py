@@ -96,6 +96,38 @@ const tela = () => el('m-txt').innerHTML;
 """
 
 
+OPCOES_DE_CANAL = r"""
+const fs = require('fs'), vm = require('vm');
+const elementos = {};
+const el = id => elementos[id] || (elementos[id] = { id, innerHTML: '', innerText: '', textContent: '', className: '',
+  value: '', style: {}, dataset: {}, disabled: false, setAttribute() {}, getAttribute: () => null, appendChild() {},
+  classList: { add() {}, remove() {}, toggle() {}, contains: () => false } });
+const contexto = { document: { getElementById: el, addEventListener() {}, querySelectorAll: () => [], hidden: false },
+  console, JSON, Promise, Object, Date, Math, setTimeout: () => 0, setInterval: () => 0, clearTimeout() {},
+  clearInterval() {}, navigator: {}, window: {}, iniciarEscritorio() {}, AbortController, confirm: () => true,
+  fetch: () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) }) };
+vm.createContext(contexto);
+vm.runInContext(fs.readFileSync(process.argv[1], 'utf8'), contexto);
+console.log(JSON.stringify({ rp: contexto.montarOpcoesCanais('2'), canais: vm.runInContext('CANAIS_PAINEL', contexto).length }));
+"""
+
+
+@unittest.skipUnless(shutil.which("node"), "Node.js não está disponível")
+class TestCanalDoVideoNaDiretoria(unittest.TestCase):
+    """O vídeo de RP chega à Diretoria já com o canal RP escolhido e travado."""
+
+    def test_canal_do_video_vem_escolhido(self):
+        saida = subprocess.check_output(["node", "-e", OPCOES_DE_CANAL, str(PAINEL)], text=True, encoding="utf-8")
+        r = json.loads(saida.strip().splitlines()[-1])
+        self.assertIn('<option value="2" selected>', r["rp"])
+        self.assertNotIn('<option value="1" selected>', r["rp"])
+        self.assertEqual(r["canais"], 2)
+
+    def test_selecao_de_canal_fica_travada_para_o_video_do_rp(self):
+        js = PAINEL.read_text(encoding="utf-8")
+        self.assertIn("(item.canal ? ' disabled", js)
+
+
 @unittest.skipUnless(shutil.which("node"), "Node.js não está disponível")
 class TestAprovacaoNaDiretoria(unittest.TestCase):
 

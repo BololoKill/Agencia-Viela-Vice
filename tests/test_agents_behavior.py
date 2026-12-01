@@ -2,8 +2,6 @@
 Testes Unitários para a Máquina de Estados e Posicionamento dos Agentes (TDD).
 """
 import unittest
-import json
-import sys
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
